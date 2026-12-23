@@ -402,9 +402,10 @@ def generate_dataset(num_originals: int = NUM_ORIGINALS, seed: int = RANDOM_SEED
         real_files = sorted(
             [p for p in REAL_ORIGINALS_DIR.iterdir() if p.suffix.lower() in {".jpg", ".jpeg", ".png"}]
         )
-    # Chaque document réel génère 5 variantes (train/val/test) en restant dans la plage 200-300 images
-    n_real_variants = 5 * len(real_files)
-    n_synth = max(100, num_originals - n_real_variants)
+    # Chaque document réel génère 12 variantes (train/val/test) en restant dans la plage 200-300 images
+    variants_per_real = 12
+    n_real_variants = variants_per_real * len(real_files)
+    n_synth = max(90, num_originals - n_real_variants)
     total_pairs = n_synth + n_real_variants
 
     # Découpage stratifié par paire (doc_id) pour éviter toute fuite entre train/val/test
@@ -428,10 +429,15 @@ def generate_dataset(num_originals: int = NUM_ORIGINALS, seed: int = RANDOM_SEED
             raw_img, regions = renderer(rng, np_rng)
             orig_img = _simulate_scan(raw_img, rng, np_rng)
         else:
-            real_idx = (doc_id - n_synth) // 5
+            variant_num = doc_id - n_synth
+            real_idx = variant_num // variants_per_real
             doc_type = "document_officiel_reel"
             base_real = Image.open(real_files[real_idx]).convert("RGB").resize((DOC_WIDTH, DOC_HEIGHT), Image.Resampling.LANCZOS)
-            orig_img = _simulate_scan(base_real, rng, np_rng)
+            # Garde des variantes nettes (non pivotées) + des variantes légèrement numérisées
+            if variant_num % 2 == 0:
+                orig_img = base_real
+            else:
+                orig_img = _simulate_scan(base_real, rng, np_rng)
             regions = {
                 "amount": (120, 220, 360, 255),
                 "date": (120, 320, 300, 350),
