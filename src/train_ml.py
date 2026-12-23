@@ -1,7 +1,9 @@
+"""Entraînement et évaluation des modèles de Machine Learning classique : SVM et Random Forest."""
+
 import json
 import pickle
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -24,7 +26,8 @@ from src.config import FEATURES_PATH, MODELS_DIR, OUTPUT_DIR, PLOTS_DIR, RANDOM_
 
 
 def compute_metrics(y_true: np.ndarray, y_prob: np.ndarray, threshold: float = 0.5) -> Dict[str, Any]:
-    """Calcule Accuracy, F1-score, Precision, Recall et AUC."""
+    """Calcule Accuracy, F1-score, Precision, Recall, AUC et les points de la courbe ROC."""
+    # Conversion des probabilités continues en classes binaires (0 = original, 1 = falsifié)
     y_pred = (y_prob >= threshold).astype(int)
     fpr, tpr, _ = roc_curve(y_true, y_prob)
     return {
@@ -44,11 +47,12 @@ def compute_metrics(y_true: np.ndarray, y_prob: np.ndarray, threshold: float = 0
 def _select_best_svm(
     X_train: np.ndarray, y_train: np.ndarray, X_val: np.ndarray, y_val: np.ndarray
 ) -> Pipeline:
-    """Sélectionne les meilleurs hyperparamètres SVM sur le jeu de validation."""
+    """Sélectionne les meilleurs hyperparamètres SVM (noyau + C) sur le jeu de validation."""
     best_auc = -1.0
     best_pipe = None
     for kernel in ["rbf", "linear"]:
         for c_val in [0.1, 1.0, 10.0, 50.0]:
+            # Pipeline : standardisation obligatoire pour SVM + calibration probabiliste
             pipe = Pipeline(
                 [
                     ("scaler", StandardScaler()),
@@ -84,7 +88,7 @@ def _select_best_rf(
                 n_estimators=n_est,
                 max_depth=max_depth,
                 random_state=RANDOM_SEED,
-                n_jobs=-1,
+                n_jobs=-1,  # Utilise tous les cœurs CPU disponibles
             )
             rf.fit(X_train, y_train)
             val_prob = rf.predict_proba(X_val)[:, 1]
@@ -97,7 +101,7 @@ def _select_best_rf(
 
 
 def _plot_rf_importance(rf: RandomForestClassifier, feature_names: List[str], out_path: Path) -> None:
-    """Sauvegarde le top 15 des caractéristiques les plus importantes pour Random Forest."""
+    """Sauvegarde le top 15 des caractéristiques les plus discriminantes pour Random Forest."""
     importances = rf.feature_importances_
     idx = np.argsort(importances)[-15:]
     plt.figure(figsize=(9, 6))
@@ -110,11 +114,12 @@ def _plot_rf_importance(rf: RandomForestClassifier, feature_names: List[str], ou
 
 
 def train_classical_ml(features_path: Path = FEATURES_PATH) -> Dict[str, Dict[str, Any]]:
-    """Entraîne et évalue SVM et Random Forest sur les caractéristiques extraites."""
+    """Entraîne et évalue SVM et Random Forest sur les 77 caractéristiques extraites."""
     ensure_dirs()
     df = pd.read_csv(features_path)
     feature_cols = [c for c in df.columns if c.startswith(("tex_", "cnt_", "hist_", "fft_"))]
 
+    # Séparation stricte selon les splits définis par paires dans metadata.csv
     train_df = df[df["split"] == "train"]
     val_df = df[df["split"] == "val"]
     test_df = df[df["split"] == "test"]
@@ -123,28 +128,32 @@ def train_classical_ml(features_path: Path = FEATURES_PATH) -> Dict[str, Dict[st
     X_val, y_val = val_df[feature_cols].values, val_df["label"].values
     X_test, y_test = test_df[feature_cols].values, test_df["label"].values
 
-    # SVM
-    svm_model = _select_best_svm(X_train, y_train, X_val, y_val)
-    # Réentraînement sur train + val avec les meilleurs hyperparamètres
+    # Fusion train + val pour l'entraînement final une fois les hyperparamètres choisis
     X_tr_val = np.vstack([X_train, X_val])
     y_tr_val = np.concatenate([y_train, y_val])
+
+    # 1. SVM
+    svm_model = _select_best_svm(X_train, y_train, X_val, y_val)
     svm_model.fit(X_tr_val, y_tr_val)
     svm_prob = svm_model.predict_proba(X_test)[:, 1]
     svm_metrics = compute_metrics(y_test, svm_prob)
 
-    # Random Forest
+    # 2. Random Forest
     rf_model = _select_best_rf(X_train, y_train, X_val, y_val)
     rf_model.fit(X_tr_val, y_tr_val)
     rf_prob = rf_model.predict_proba(X_test)[:, 1]
     rf_metrics = compute_metrics(y_test, rf_prob)
 
+    # Sauvegarde des modèles entraînés sur disque (.pkl)
     with open(MODELS_DIR / "svm_pipeline.pkl", "wb") as f:
         pickle.dump(svm_model, f)
     with open(MODELS_DIR / "rf_model.pkl", "wb") as f:
         pickle.dump(rf_model, f)
 
+    # Graphique d'importance des variables
     _plot_rf_importance(rf_model, feature_cols, PLOTS_DIR / "rf_feature_importance.png")
 
+    # Sauvegarde des métriques au format JSON pour evaluate.py
     results = {"SVM": svm_metrics, "Random Forest": rf_metrics}
     with open(OUTPUT_DIR / "ml_results.json", "w", encoding="utf-8") as f:
         json.dump(results, f, indent=2)

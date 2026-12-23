@@ -1,3 +1,5 @@
+"""Entraînement et évaluation des modèles Deep Learning : CNN personnalisé et ResNet-18 (Transfer Learning)."""
+
 import json
 import random
 from pathlib import Path
@@ -18,13 +20,14 @@ from src.train_ml import compute_metrics
 
 
 def _set_seed(seed: int = RANDOM_SEED) -> None:
+    """Fixe les graines aléatoires Python, NumPy et PyTorch pour la reproductibilité."""
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
 
 
 class DocumentDataset(Dataset):
-    """Dataset PyTorch pour les images de documents originaux et falsifiés."""
+    """Dataset PyTorch chargeant les images de documents et leurs étiquettes (0 ou 1)."""
 
     def __init__(self, df: pd.DataFrame, transform: transforms.Compose) -> None:
         self.paths = [BASE_DIR / str(p) for p in df["image_path"].tolist()]
@@ -42,10 +45,11 @@ class DocumentDataset(Dataset):
 
 
 class SimpleCNN(nn.Module):
-    """Architecture CNN personnalisée pour la détection de falsifications."""
+    """Architecture CNN personnalisée à 4 blocs convolutifs avec pooling spatial 4x4."""
 
     def __init__(self) -> None:
         super().__init__()
+        # Extracteur de caractéristiques visuelles (3 -> 32 -> 64 -> 128 -> 256 canaux)
         self.features = nn.Sequential(
             nn.Conv2d(3, 32, kernel_size=3, padding=1),
             nn.BatchNorm2d(32),
@@ -62,8 +66,10 @@ class SimpleCNN(nn.Module):
             nn.Conv2d(128, 256, kernel_size=3, padding=1),
             nn.BatchNorm2d(256),
             nn.ReLU(inplace=True),
+            # Conserve une grille 4x4 pour préserver la localisation des zones falsifiées
             nn.AdaptiveAvgPool2d((4, 4)),
         )
+        # Tête de classification binaire
         self.classifier = nn.Sequential(
             nn.Flatten(),
             nn.Dropout(0.3),
@@ -78,15 +84,19 @@ class SimpleCNN(nn.Module):
 
 
 def _build_resnet18() -> nn.Module:
-    """Construit un modèle ResNet-18 pré-entraîné adapté à la classification binaire."""
+    """Construit un modèle ResNet-18 pré-entraîné sur ImageNet adapté à la classification binaire."""
     try:
         model = models.resnet18(weights=models.ResNet18_Weights.DEFAULT)
     except Exception:
+        # Solution de repli sans poids pré-entraînés si hors ligne
         model = models.resnet18(weights=None)
-    # Gèle les premières couches, fine-tune layer3, layer4 et fc
+
+    # Gèle les couches basses (conv1, layer1, layer2) et fine-tune layer3, layer4 et fc
     for name, param in model.named_parameters():
         if not name.startswith(("layer3", "layer4", "fc")):
             param.requires_grad = False
+
+    # Remplace la dernière couche (1000 classes ImageNet -> 1 sortie binaire)
     in_features = model.fc.in_features
     model.fc = nn.Sequential(
         nn.Dropout(0.3),
@@ -96,6 +106,7 @@ def _build_resnet18() -> nn.Module:
 
 
 def _evaluate_loader(model: nn.Module, loader: DataLoader, device: torch.device) -> Tuple[np.ndarray, np.ndarray, float]:
+    """Évalue un modèle PyTorch sur un DataLoader et retourne (cibles, probabilités, perte moyenne)."""
     model.eval()
     criterion = nn.BCEWithLogitsLoss()
     probs: List[float] = []
@@ -124,6 +135,7 @@ def _train_model(
     ckpt_path: Path,
     device: torch.device,
 ) -> Tuple[Dict[str, Any], Dict[str, List[float]]]:
+    """Boucle d'entraînement complète avec sauvegarde du meilleur checkpoint selon l'AUC validation."""
     model = model.to(device)
     criterion = nn.BCEWithLogitsLoss()
     optimizer = torch.optim.AdamW(filter(lambda p: p.requires_grad, model.parameters()), lr=lr, weight_decay=1e-4)
@@ -139,15 +151,16 @@ def _train_model(
         n_samples = 0
         for x, y in train_loader:
             x, y = x.to(device), y.to(device)
-            optimizer.zero_grad()
-            logits = model(x).squeeze(-1)
-            loss = criterion(logits, y)
-            loss.backward()
-            optimizer.step()
+            optimizer.zero_grad()          # Réinitialise les gradients
+            logits = model(x).squeeze(-1)  # Passage avant
+            loss = criterion(logits, y)    # Calcul de la perte BCE
+            loss.backward()                # Rétropropagation
+            optimizer.step()               # Mise à jour des poids
             running_loss += float(loss.item()) * len(y)
             n_samples += len(y)
         scheduler.step()
 
+        # Évaluation en fin d'époque sur le jeu de validation
         train_loss = running_loss / max(1, n_samples)
         y_val, p_val, val_loss = _evaluate_loader(model, val_loader, device)
         val_auc = float(roc_auc_score(y_val, p_val))
@@ -155,6 +168,7 @@ def _train_model(
         history["val_loss"].append(val_loss)
         history["val_auc"].append(val_auc)
 
+        # Sauvegarde le modèle s'il améliore l'AUC de validation (ou la perte en cas d'égalité)
         if val_auc > best_val_auc or (np.isclose(val_auc, best_val_auc) and val_loss < best_val_loss):
             best_val_auc = val_auc
             best_val_loss = val_loss
@@ -162,6 +176,7 @@ def _train_model(
 
         print(f"[{name}] Epoch {epoch:02d}/{epochs} | train_loss={train_loss:.4f} | val_loss={val_loss:.4f} | val_auc={val_auc:.3f}")
 
+    # Recharge le meilleur modèle sauvegardé avant l'évaluation finale sur le jeu de test
     model.load_state_dict(torch.load(ckpt_path, map_location=device, weights_only=True))
     y_test, p_test, _ = _evaluate_loader(model, test_loader, device)
     metrics = compute_metrics(y_test, p_test)
@@ -169,6 +184,7 @@ def _train_model(
 
 
 def _plot_training_history(histories: Dict[str, Dict[str, List[float]]], out_path: Path) -> None:
+    """Trace l'évolution de la perte et de l'AUC de validation pour CNN et ResNet-18."""
     fig, axes = plt.subplots(1, 2, figsize=(11, 4.5))
     for name, h in histories.items():
         epochs = range(1, len(h["train_loss"]) + 1)
@@ -193,13 +209,14 @@ def _plot_training_history(histories: Dict[str, Dict[str, List[float]]], out_pat
 
 
 def train_deep_learning(metadata_path: Path = METADATA_PATH) -> Dict[str, Dict[str, Any]]:
-    """Entraîne et évalue SimpleCNN et ResNet18 (Transfer Learning)."""
+    """Entraîne et évalue SimpleCNN et ResNet-18 (Transfer Learning)."""
     ensure_dirs()
     _set_seed()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"[DL] Périphérique utilisé : {device}")
 
     df = pd.read_csv(metadata_path)
+    # Normalisation standard ImageNet pour les réseaux convolutifs
     tfm = transforms.Compose(
         [
             transforms.Resize((DL_IMG_SIZE, DL_IMG_SIZE)),
@@ -216,6 +233,7 @@ def train_deep_learning(metadata_path: Path = METADATA_PATH) -> Dict[str, Dict[s
     val_loader = DataLoader(val_ds, batch_size=16, shuffle=False)
     test_loader = DataLoader(test_ds, batch_size=16, shuffle=False)
 
+    # 1. Entraînement du CNN personnalisé
     cnn_metrics, cnn_hist = _train_model(
         SimpleCNN(),
         "CNN",
@@ -228,6 +246,7 @@ def train_deep_learning(metadata_path: Path = METADATA_PATH) -> Dict[str, Dict[s
         device=device,
     )
 
+    # 2. Entraînement de ResNet-18 avec Transfer Learning
     resnet_metrics, resnet_hist = _train_model(
         _build_resnet18(),
         "ResNet18",

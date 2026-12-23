@@ -1,3 +1,10 @@
+"""Génération de la base de données de documents (originaux et falsifiés).
+Produit 280 images (512x512) réparties entre :
+- 4 gabarits synthétiques : facture, attestation, formulaire administratif, diplôme officiel
+- Des documents réels placés dans data/real_originals/ (si présents)
+Et applique 4 types de falsifications artificielles avec masques de vérité terrain.
+"""
+
 import io
 import random
 from pathlib import Path
@@ -40,6 +47,7 @@ TAMPER_TYPES = ["text_modification", "region_replacement", "element_addition", "
 
 def _get_font(size: int, bold: bool = False) -> ImageFont.ImageFont:
     """Charge une police système Windows/Linux ou bascule sur la police par défaut."""
+    # Sélectionne un chemin de police TrueType selon le style (gras ou normal)
     candidates = (
         ["C:/Windows/Fonts/arialbd.ttf", "C:/Windows/Fonts/calibrib.ttf", "DejaVuSans-Bold.ttf"]
         if bold
@@ -55,6 +63,7 @@ def _get_font(size: int, bold: bool = False) -> ImageFont.ImageFont:
 
 def _add_paper_texture(rng: np.random.Generator, width: int, height: int) -> np.ndarray:
     """Génère un fond papier réaliste légèrement texturé."""
+    # Crée une base uniforme gris très clair simulant une feuille blanche
     base_val = rng.integers(240, 252)
     paper = np.full((height, width, 3), base_val, dtype=np.float32)
     # Léger gradient d'éclairage
@@ -69,6 +78,7 @@ def _add_paper_texture(rng: np.random.Generator, width: int, height: int) -> np.
 
 def _draw_stamp(draw: ImageDraw.ImageDraw, cx: int, cy: int, text: str, color: Tuple[int, int, int]) -> None:
     """Dessine un cachet circulaire."""
+    # Double cercle concentrique + texte centré pour imiter un tampon officiel
     r = 34
     draw.ellipse((cx - r, cy - r, cx + r, cy + r), outline=color, width=2)
     draw.ellipse((cx - r + 5, cy - r + 5, cx + r - 5, cy + r - 5), outline=color, width=1)
@@ -78,6 +88,7 @@ def _draw_stamp(draw: ImageDraw.ImageDraw, cx: int, cy: int, text: str, color: T
 
 def _draw_signature(draw: ImageDraw.ImageDraw, x: int, y: int, rng: random.Random) -> None:
     """Dessine une signature manuscrite synthétique."""
+    # Génère une courbe sinusoïdale perturbée aléatoirement pour simuler une signature
     pts = []
     cur_x, cur_y = x, y
     for i in range(14):
@@ -152,6 +163,7 @@ def _render_invoice(rng: random.Random, np_rng: np.random.Generator) -> Tuple[Im
     _draw_signature(draw, 330, 425, rng)
     draw.text((330, 455), "Signature autorisee", fill=(90, 90, 90), font=f_small)
 
+    # Définit les coordonnées (x1, y1, x2, y2) des zones cibles pour les futures falsifications
     regions = {
         "amount": (302, yt + 44, DOC_WIDTH - 28, yt + 72),
         "date": (355, 38, 485, 65),
@@ -196,6 +208,7 @@ def _render_certificate(rng: random.Random, np_rng: np.random.Generator) -> Tupl
     _draw_signature(draw, 320, 405, rng)
     draw.text((320, 442), "Le Directeur", fill=(70, 70, 70), font=f_small)
 
+    # Définit les coordonnées (x1, y1, x2, y2) des zones cibles pour les futures falsifications
     regions = {
         "amount": (115, 194, 340, 224),
         "date": (140, 300, 265, 326),
@@ -245,6 +258,7 @@ def _render_admin_form(rng: random.Random, np_rng: np.random.Generator) -> Tuple
 
     _draw_stamp(draw, 395, 405, "ORIGINAL", (45, 75, 155))
 
+    # Définit les coordonnées (x1, y1, x2, y2) des zones cibles pour les futures falsifications
     regions = {
         "amount": field_boxes[3],
         "date": field_boxes[2],
@@ -292,6 +306,7 @@ def _render_diploma(rng: random.Random, np_rng: np.random.Generator) -> Tuple[Im
     _draw_signature(draw, 315, 400, rng)
     draw.text((315, 438), "Le Doyen / President", fill=(70, 70, 70), font=f_small)
 
+    # Définit les coordonnées (x1, y1, x2, y2) des zones cibles pour les futures falsifications
     regions = {
         "amount": (50, 260, 340, 288),
         "date": (80, 294, 210, 316),
@@ -334,6 +349,7 @@ def _apply_tampering(
     mask = np.zeros((DOC_HEIGHT, DOC_WIDTH), dtype=np.uint8)
     draw = ImageDraw.Draw(forged)
 
+    # Récupère les coordonnées du champ cible et le recouvre avec un texte différent
     if tamper_type == "text_modification":
         x1, y1, x2, y2 = regions["amount"]
         # Échantillonne la couleur locale du fond et réécrit un faux montant/texte
@@ -345,6 +361,7 @@ def _apply_tampering(
         draw.text((x1 + 8, y1 + 6), fake_text, fill=(10, 10, 10), font=fake_font)
         mask[y1:y2, x1:x2] = 255
 
+    # Copier-coller d'une zone du document sur une autre zone (splicing / copy-move)
     elif tamper_type == "region_replacement":
         sx1, sy1, sx2, sy2 = regions["row"]
         tx1, ty1, tx2, ty2 = regions["date"]
@@ -356,6 +373,7 @@ def _apply_tampering(
         forged.paste(Image.fromarray(patch_arr), (tx1, ty1))
         mask[ty1 : ty1 + h, tx1 : tx1 + w] = 255
 
+    # Ajout d'un faux tampon rouge sur une zone initialement vide
     elif tamper_type == "element_addition":
         ex1, ey1, ex2, ey2 = regions["empty"]
         cx = (ex1 + ex2) // 2
@@ -363,6 +381,7 @@ def _apply_tampering(
         _draw_stamp(draw, cx, cy, rng.choice(["PAYE", "URGENT", "MODIFIE"]), (185, 30, 30))
         mask[max(0, cy - 36) : min(DOC_HEIGHT, cy + 36), max(0, cx - 36) : min(DOC_WIDTH, cx + 36)] = 255
 
+    # Effacement d'un élément (tampon) par remplissage médian + léger flou gaussien
     elif tamper_type == "element_removal":
         x1, y1, x2, y2 = regions["stamp"]
         arr = np.array(forged)
@@ -438,7 +457,8 @@ def generate_dataset(num_originals: int = NUM_ORIGINALS, seed: int = RANDOM_SEED
                 orig_img = base_real
             else:
                 orig_img = _simulate_scan(base_real, rng, np_rng)
-            regions = {
+            # Définit les coordonnées (x1, y1, x2, y2) des zones cibles pour les futures falsifications
+    regions = {
                 "amount": (120, 220, 360, 255),
                 "date": (120, 320, 300, 350),
                 "stamp": (70, 350, 160, 440),

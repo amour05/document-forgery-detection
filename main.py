@@ -1,5 +1,6 @@
 """Point d'entrée principal du Projet 3 :
 Reconnaissance automatique des documents et détection de falsifications.
+Exécute séquentiellement les 6 étapes du cahier des charges + la visualisation optionnelle.
 """
 
 from src.evaluate import generate_comparison_report
@@ -11,21 +12,28 @@ from src.visualize_tampering import visualize_suspicious_zones
 
 
 def main() -> None:
+    """Lance le pipeline complet de bout en bout."""
+    # Étapes 1 à 3 : constitution de la base (originaux + falsifications artificielles)
     print("=== Étape 1-3 : Génération de la base de documents (originaux & falsifiés) ===")
     generate_dataset()
 
+    # Étape 4 : extraction des 4 familles de caractéristiques (Texture, Contours, Histogrammes, Fourier)
     print("\n=== Étape 4 : Extraction des caractéristiques (Texture, Contours, Histogrammes, Fourier) ===")
     extract_all_features()
 
+    # Étape 5a : entraînement et évaluation des modèles de Machine Learning classique
     print("\n=== Étape 5a : Entraînement Machine Learning classique (SVM & Random Forest) ===")
     train_classical_ml()
 
+    # Étape 5b : entraînement et évaluation des modèles de Deep Learning
     print("\n=== Étape 5b : Entraînement Deep Learning (CNN & ResNet-18 Transfer Learning) ===")
     train_deep_learning()
 
+    # Étape 6 : génération du tableau comparatif et des courbes ROC / matrices de confusion
     print("\n=== Étape 6 : Évaluation et comparaison globale ===")
     generate_comparison_report()
 
+    # Livrable optionnel : cartes des zones suspectes (ELA + Grad-CAM)
     print("\n=== Optionnel : Visualisation des zones suspectes (ELA & Grad-CAM) ===")
     visualize_suspicious_zones()
 
@@ -33,4 +41,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    # Exécute main() uniquement si le script est lancé directement
     main()
