@@ -1,0 +1,418 @@
+import io
+import random
+from pathlib import Path
+from typing import Dict, List, Tuple
+
+import cv2
+import numpy as np
+import pandas as pd
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
+
+from src.config import (
+    DOC_HEIGHT,
+    DOC_WIDTH,
+    FORGED_DIR,
+    MASKS_DIR,
+    METADATA_PATH,
+    NUM_ORIGINALS,
+    ORIGINAL_DIR,
+    RANDOM_SEED,
+    ensure_dirs,
+)
+
+FIRST_NAMES = ["Amine", "Sara", "Youssef", "Nadia", "Karim", "Lina", "Omar", "Salma", "Mehdi", "Ines"]
+LAST_NAMES = ["Benali", "El Mansouri", "Tazi", "Berrada", "Chraibi", "Idrissi", "Alami", "Fassi", "Ziani", "Kettani"]
+COMPANIES = ["Atlas Tech SARL", "Maghreb Solutions", "Horizon Services", "Nova Conseil", "Delta Industrie"]
+ITEMS = [
+    "Audit systeme",
+    "Licence logiciel",
+    "Maintenance annuelle",
+    "Formation equipe",
+    "Hebergement cloud",
+    "Developpement API",
+    "Support technique",
+]
+TAMPER_TYPES = ["text_modification", "region_replacement", "element_addition", "element_removal"]
+
+
+def _get_font(size: int, bold: bool = False) -> ImageFont.ImageFont:
+    """Charge une police système Windows/Linux ou bascule sur la police par défaut."""
+    candidates = (
+        ["C:/Windows/Fonts/arialbd.ttf", "C:/Windows/Fonts/calibrib.ttf", "DejaVuSans-Bold.ttf"]
+        if bold
+        else ["C:/Windows/Fonts/arial.ttf", "C:/Windows/Fonts/calibri.ttf", "DejaVuSans.ttf"]
+    )
+    for path in candidates:
+        try:
+            return ImageFont.truetype(path, size=size)
+        except OSError:
+            continue
+    return ImageFont.load_default()
+
+
+def _add_paper_texture(rng: np.random.Generator, width: int, height: int) -> np.ndarray:
+    """Génère un fond papier réaliste légèrement texturé."""
+    base_val = rng.integers(240, 252)
+    paper = np.full((height, width, 3), base_val, dtype=np.float32)
+    # Léger gradient d'éclairage
+    gx = np.linspace(-6, 6, width, dtype=np.float32)[None, :]
+    gy = np.linspace(-6, 6, height, dtype=np.float32)[:, None]
+    paper += (gx + gy)[:, :, None]
+    # Grain fin du papier
+    noise = rng.normal(0, 2.2, (height, width, 3)).astype(np.float32)
+    paper = np.clip(paper + noise, 0, 255).astype(np.uint8)
+    return paper
+
+
+def _draw_stamp(draw: ImageDraw.ImageDraw, cx: int, cy: int, text: str, color: Tuple[int, int, int]) -> None:
+    """Dessine un cachet circulaire."""
+    r = 34
+    draw.ellipse((cx - r, cy - r, cx + r, cy + r), outline=color, width=2)
+    draw.ellipse((cx - r + 5, cy - r + 5, cx + r - 5, cy + r - 5), outline=color, width=1)
+    font = _get_font(11, bold=True)
+    draw.text((cx - 24, cy - 6), text, fill=color, font=font)
+
+
+def _draw_signature(draw: ImageDraw.ImageDraw, x: int, y: int, rng: random.Random) -> None:
+    """Dessine une signature manuscrite synthétique."""
+    pts = []
+    cur_x, cur_y = x, y
+    for i in range(14):
+        cur_x += rng.randint(4, 9)
+        cur_y = y + int(10 * np.sin(i * 0.9) + rng.randint(-4, 4))
+        pts.append((cur_x, cur_y))
+    draw.line(pts, fill=(25, 45, 110), width=2)
+
+
+def _render_invoice(rng: random.Random, np_rng: np.random.Generator) -> Tuple[Image.Image, Dict[str, Tuple[int, int, int, int]]]:
+    """Génère une facture synthétique et retourne les zones clés."""
+    img = Image.fromarray(_add_paper_texture(np_rng, DOC_WIDTH, DOC_HEIGHT))
+    draw = ImageDraw.Draw(img)
+
+    f_title = _get_font(20, bold=True)
+    f_bold = _get_font(13, bold=True)
+    f_reg = _get_font(12, bold=False)
+    f_small = _get_font(10, bold=False)
+
+    company = rng.choice(COMPANIES)
+    client = f"{rng.choice(FIRST_NAMES)} {rng.choice(LAST_NAMES)}"
+    inv_num = f"FAC-2026-{rng.randint(1000, 9999)}"
+    date_str = f"{rng.randint(1, 28):02d}/{rng.randint(1, 12):02d}/2026"
+
+    # En-tête
+    draw.rectangle((24, 24, DOC_WIDTH - 24, 78), fill=(32, 64, 112))
+    draw.text((38, 38), f"FACTURE  {inv_num}", fill=(255, 255, 255), font=f_title)
+    draw.text((360, 44), f"Date: {date_str}", fill=(230, 238, 250), font=f_reg)
+
+    # Émetteur & Client
+    draw.text((32, 95), f"Emetteur : {company}", fill=(20, 20, 20), font=f_bold)
+    draw.text((32, 115), "Adresse : 14 Av. Mohammed V, Rabat", fill=(60, 60, 60), font=f_small)
+    draw.text((290, 95), f"Client : {client}", fill=(20, 20, 20), font=f_bold)
+    draw.text((290, 115), f"Ref Client : CL-{rng.randint(100, 999)}", fill=(60, 60, 60), font=f_small)
+
+    # Tableau
+    y_table = 155
+    draw.rectangle((28, y_table, DOC_WIDTH - 28, y_table + 26), fill=(225, 232, 242), outline=(140, 150, 165))
+    draw.text((36, y_table + 6), "Description", fill=(20, 20, 20), font=f_bold)
+    draw.text((280, y_table + 6), "Qte", fill=(20, 20, 20), font=f_bold)
+    draw.text((340, y_table + 6), "PU (DH)", fill=(20, 20, 20), font=f_bold)
+    draw.text((420, y_table + 6), "Total", fill=(20, 20, 20), font=f_bold)
+
+    total_ht = 0
+    chosen_items = rng.sample(ITEMS, 4)
+    row_boxes = []
+    for idx, item in enumerate(chosen_items):
+        ry = y_table + 26 + idx * 32
+        qty = rng.randint(1, 5)
+        pu = rng.choice([450, 800, 1200, 1500, 2400, 3200])
+        line_tot = qty * pu
+        total_ht += line_tot
+        draw.rectangle((28, ry, DOC_WIDTH - 28, ry + 32), outline=(180, 185, 195))
+        draw.text((36, ry + 9), item, fill=(30, 30, 30), font=f_reg)
+        draw.text((286, ry + 9), str(qty), fill=(30, 30, 30), font=f_reg)
+        draw.text((342, ry + 9), f"{pu}", fill=(30, 30, 30), font=f_reg)
+        draw.text((420, ry + 9), f"{line_tot}", fill=(30, 30, 30), font=f_reg)
+        row_boxes.append((32, ry + 2, DOC_WIDTH - 32, ry + 30))
+
+    tva = int(total_ht * 0.20)
+    ttc = total_ht + tva
+
+    # Totaux
+    yt = y_table + 26 + 4 * 32 + 20
+    draw.text((310, yt), f"Total HT  : {total_ht} DH", fill=(30, 30, 30), font=f_reg)
+    draw.text((310, yt + 22), f"TVA (20%) : {tva} DH", fill=(30, 30, 30), font=f_reg)
+    draw.rectangle((302, yt + 44, DOC_WIDTH - 28, yt + 72), fill=(235, 240, 248), outline=(32, 64, 112))
+    draw.text((310, yt + 50), f"Total TTC : {ttc} DH", fill=(20, 40, 90), font=f_bold)
+
+    # Cachet & signature
+    _draw_stamp(draw, 110, 415, "CERTIFIE", (175, 45, 45))
+    _draw_signature(draw, 330, 425, rng)
+    draw.text((330, 455), "Signature autorisee", fill=(90, 90, 90), font=f_small)
+
+    regions = {
+        "amount": (302, yt + 44, DOC_WIDTH - 28, yt + 72),
+        "date": (355, 38, 485, 65),
+        "stamp": (70, 375, 150, 455),
+        "signature": (320, 405, 465, 452),
+        "row": row_boxes[1],
+        "empty": (40, 330, 240, 365),
+    }
+    return img, regions
+
+
+def _render_certificate(rng: random.Random, np_rng: np.random.Generator) -> Tuple[Image.Image, Dict[str, Tuple[int, int, int, int]]]:
+    """Génère une attestation / certificat synthétique."""
+    img = Image.fromarray(_add_paper_texture(np_rng, DOC_WIDTH, DOC_HEIGHT))
+    draw = ImageDraw.Draw(img)
+
+    f_title = _get_font(22, bold=True)
+    f_bold = _get_font(14, bold=True)
+    f_reg = _get_font(13, bold=False)
+    f_small = _get_font(10, bold=False)
+
+    # Double bordure
+    draw.rectangle((18, 18, DOC_WIDTH - 18, DOC_HEIGHT - 18), outline=(40, 70, 120), width=3)
+    draw.rectangle((26, 26, DOC_WIDTH - 26, DOC_HEIGHT - 26), outline=(140, 160, 190), width=1)
+
+    draw.text((105, 52), "ATTESTATION OFFICIELLE", fill=(30, 55, 105), font=f_title)
+    draw.line((90, 86, DOC_WIDTH - 90, 86), fill=(40, 70, 120), width=2)
+
+    person = f"{rng.choice(FIRST_NAMES)} {rng.choice(LAST_NAMES)}"
+    cin = f"AB{rng.randint(100000, 999999)}"
+    date_str = f"{rng.randint(1, 28):02d}/{rng.randint(1, 12):02d}/2026"
+    ref_num = f"REF-{rng.randint(10000, 99999)}"
+
+    draw.text((48, 125), f"Reference : {ref_num}", fill=(60, 60, 60), font=f_small)
+    draw.text((48, 160), "Nous soussignes certifions par la presente que :", fill=(25, 25, 25), font=f_reg)
+    draw.text((120, 200), f"M./Mme {person}", fill=(15, 35, 85), font=f_bold)
+    draw.text((48, 240), f"Titulaire de la piece d'identite N° : {cin}", fill=(25, 25, 25), font=f_reg)
+    draw.text((48, 275), "A valide avec succes l'ensemble des modules requis", fill=(25, 25, 25), font=f_reg)
+    draw.text((48, 305), f"Fait a Rabat, le {date_str}.", fill=(25, 25, 25), font=f_reg)
+
+    _draw_stamp(draw, 125, 405, "VALIDE", (35, 125, 65))
+    _draw_signature(draw, 320, 405, rng)
+    draw.text((320, 442), "Le Directeur", fill=(70, 70, 70), font=f_small)
+
+    regions = {
+        "amount": (115, 194, 340, 224),
+        "date": (140, 300, 265, 326),
+        "stamp": (85, 365, 165, 445),
+        "signature": (312, 385, 455, 435),
+        "row": (45, 235, 370, 262),
+        "empty": (180, 340, 420, 370),
+    }
+    return img, regions
+
+
+def _render_admin_form(rng: random.Random, np_rng: np.random.Generator) -> Tuple[Image.Image, Dict[str, Tuple[int, int, int, int]]]:
+    """Génère un relevé / formulaire administratif synthétique."""
+    img = Image.fromarray(_add_paper_texture(np_rng, DOC_WIDTH, DOC_HEIGHT))
+    draw = ImageDraw.Draw(img)
+
+    f_title = _get_font(18, bold=True)
+    f_bold = _get_font(12, bold=True)
+    f_reg = _get_font(12, bold=False)
+
+    draw.rectangle((24, 24, DOC_WIDTH - 24, 68), fill=(235, 238, 242), outline=(80, 85, 95))
+    draw.text((38, 37), "RELEVE ADMINISTRATIF / DOSSIER", fill=(25, 25, 35), font=f_title)
+
+    fields = [
+        ("Nom complet", f"{rng.choice(FIRST_NAMES)} {rng.choice(LAST_NAMES)}"),
+        ("N° Dossier", f"DOS-{rng.randint(10000, 99999)}"),
+        ("Date emission", f"{rng.randint(1, 28):02d}/{rng.randint(1, 12):02d}/2026"),
+        ("Montant alloue", f"{rng.randint(25, 180) * 100} DH"),
+        ("Statut", rng.choice(["APPROUVE", "VERIFIE", "CONFORME"])),
+    ]
+
+    field_boxes = []
+    for i, (k, v) in enumerate(fields):
+        y = 95 + i * 48
+        draw.rectangle((32, y, 210, y + 36), fill=(242, 244, 247), outline=(150, 155, 165))
+        draw.rectangle((210, y, DOC_WIDTH - 32, y + 36), outline=(150, 155, 165))
+        draw.text((42, y + 10), k, fill=(40, 40, 40), font=f_bold)
+        draw.text((224, y + 10), v, fill=(15, 25, 55), font=f_reg)
+        field_boxes.append((215, y + 3, DOC_WIDTH - 36, y + 33))
+
+    # Code-barres simulé
+    bx = 40
+    for _ in range(38):
+        w = rng.choice([2, 3, 5])
+        draw.rectangle((bx, 375, bx + w, 430), fill=(25, 25, 25))
+        bx += w + rng.choice([2, 4])
+
+    _draw_stamp(draw, 395, 405, "ORIGINAL", (45, 75, 155))
+
+    regions = {
+        "amount": field_boxes[3],
+        "date": field_boxes[2],
+        "stamp": (355, 365, 435, 445),
+        "signature": (355, 365, 435, 445),
+        "row": field_boxes[1],
+        "empty": (220, 345, 340, 375),
+    }
+    return img, regions
+
+
+def _simulate_scan(img: Image.Image, rng: random.Random, np_rng: np.random.Generator) -> Image.Image:
+    """Simule une numérisation (légère rotation, bruit capteur, compression JPEG)."""
+    angle = rng.uniform(-1.0, 1.0)
+    bg_color = (245, 245, 245)
+    rotated = img.rotate(angle, resample=Image.Resampling.BILINEAR, fillcolor=bg_color)
+    arr = np.array(rotated, dtype=np.float32)
+    arr += np_rng.normal(0, 1.8, arr.shape).astype(np.float32)
+    arr = np.clip(arr, 0, 255).astype(np.uint8)
+    scanned = Image.fromarray(arr)
+    # Compression JPEG réaliste
+    buf = io.BytesIO()
+    scanned.save(buf, format="JPEG", quality=rng.randint(82, 93))
+    buf.seek(0)
+    return Image.open(buf).convert("RGB")
+
+
+def _apply_tampering(
+    orig_img: Image.Image,
+    regions: Dict[str, Tuple[int, int, int, int]],
+    tamper_type: str,
+    rng: random.Random,
+    np_rng: np.random.Generator,
+) -> Tuple[Image.Image, np.ndarray]:
+    """Applique une falsification artificielle et retourne l'image + masque binaire."""
+    forged = orig_img.copy()
+    mask = np.zeros((DOC_HEIGHT, DOC_WIDTH), dtype=np.uint8)
+    draw = ImageDraw.Draw(forged)
+
+    if tamper_type == "text_modification":
+        x1, y1, x2, y2 = regions["amount"]
+        # Échantillonne la couleur locale du fond et réécrit un faux montant/texte
+        arr = np.array(forged)
+        bg = tuple(int(c) for c in np.median(arr[y1:y2, x1:x2], axis=(0, 1)))
+        draw.rectangle((x1 + 2, y1 + 2, x2 - 2, y2 - 2), fill=bg)
+        fake_font = _get_font(13, bold=True)
+        fake_text = rng.choice(["99990 DH", "12/12/2029", "95000 DH", "M. X. Inconnu"])
+        draw.text((x1 + 8, y1 + 6), fake_text, fill=(10, 10, 10), font=fake_font)
+        mask[y1:y2, x1:x2] = 255
+
+    elif tamper_type == "region_replacement":
+        sx1, sy1, sx2, sy2 = regions["row"]
+        tx1, ty1, tx2, ty2 = regions["date"]
+        w = min(sx2 - sx1, tx2 - tx1, 140)
+        h = min(sy2 - sy1, ty2 - ty1, 28)
+        patch = forged.crop((sx1, sy1, sx1 + w, sy1 + h))
+        # Légère modification de luminosité lors du copier-coller
+        patch_arr = np.clip(np.array(patch, dtype=np.float32) * rng.uniform(0.95, 1.05), 0, 255).astype(np.uint8)
+        forged.paste(Image.fromarray(patch_arr), (tx1, ty1))
+        mask[ty1 : ty1 + h, tx1 : tx1 + w] = 255
+
+    elif tamper_type == "element_addition":
+        ex1, ey1, ex2, ey2 = regions["empty"]
+        cx = (ex1 + ex2) // 2
+        cy = (ey1 + ey2) // 2
+        _draw_stamp(draw, cx, cy, rng.choice(["PAYE", "URGENT", "MODIFIE"]), (185, 30, 30))
+        mask[max(0, cy - 36) : min(DOC_HEIGHT, cy + 36), max(0, cx - 36) : min(DOC_WIDTH, cx + 36)] = 255
+
+    elif tamper_type == "element_removal":
+        x1, y1, x2, y2 = regions["stamp"]
+        arr = np.array(forged)
+        # Remplace la zone par un patch papier flouté (effacement)
+        patch = arr[max(0, y1 - 10) : min(DOC_HEIGHT, y2 + 10), max(0, x1 - 10) : min(DOC_WIDTH, x2 + 10)]
+        median_col = np.median(patch, axis=(0, 1)).astype(np.uint8)
+        clean_patch = np.full((y2 - y1, x2 - x1, 3), median_col, dtype=np.uint8)
+        clean_patch = np.clip(clean_patch.astype(np.float32) + np_rng.normal(0, 1.0, clean_patch.shape), 0, 255).astype(np.uint8)
+        forged.paste(Image.fromarray(clean_patch), (x1, y1))
+        forged_part = forged.crop((x1 - 4, y1 - 4, x2 + 4, y2 + 4)).filter(ImageFilter.GaussianBlur(radius=0.8))
+        forged.paste(forged_part, (x1 - 4, y1 - 4))
+        mask[y1:y2, x1:x2] = 255
+
+    # Re-compression JPEG (double compression typique d'une falsification)
+    buf = io.BytesIO()
+    forged.save(buf, format="JPEG", quality=rng.randint(72, 85))
+    buf.seek(0)
+    return Image.open(buf).convert("RGB"), mask
+
+
+def generate_dataset(num_originals: int = NUM_ORIGINALS, seed: int = RANDOM_SEED) -> pd.DataFrame:
+    """Génère la base complète de documents originaux et falsifiés."""
+    ensure_dirs()
+    rng = random.Random(seed)
+    np_rng = np.random.default_rng(seed)
+
+    renderers = [
+        ("facture", _render_invoice),
+        ("attestation", _render_certificate),
+        ("formulaire", _render_admin_form),
+    ]
+
+    # Découpage stratifié par paire (doc_id) pour éviter toute fuite entre train/val/test
+    doc_ids = list(range(num_originals))
+    rng.shuffle(doc_ids)
+    n_train = int(0.70 * num_originals)
+    n_val = int(0.15 * num_originals)
+    split_map: Dict[int, str] = {}
+    for idx, d_id in enumerate(doc_ids):
+        if idx < n_train:
+            split_map[d_id] = "train"
+        elif idx < n_train + n_val:
+            split_map[d_id] = "val"
+        else:
+            split_map[d_id] = "test"
+
+    records: List[Dict[str, object]] = []
+    for doc_id in range(num_originals):
+        doc_type, renderer = renderers[doc_id % len(renderers)]
+        raw_img, regions = renderer(rng, np_rng)
+        orig_img = _simulate_scan(raw_img, rng, np_rng)
+
+        # 50% des originaux subissent aussi une ré-enregistrement bénin (évite un biais trivial de double compression globale)
+        orig_to_save = orig_img
+        if rng.random() < 0.5:
+            buf_orig = io.BytesIO()
+            orig_img.save(buf_orig, format="JPEG", quality=rng.randint(76, 90))
+            buf_orig.seek(0)
+            orig_to_save = Image.open(buf_orig).convert("RGB")
+
+        orig_path = ORIGINAL_DIR / f"doc_{doc_id:03d}_orig.jpg"
+        orig_to_save.save(orig_path, quality=rng.randint(78, 92))
+
+        tamper_type = TAMPER_TYPES[doc_id % len(TAMPER_TYPES)]
+        forged_img, mask = _apply_tampering(orig_img, regions, tamper_type, rng, np_rng)
+
+        forged_path = FORGED_DIR / f"doc_{doc_id:03d}_forged_{tamper_type}.jpg"
+        forged_img.save(forged_path, quality=rng.randint(78, 92))
+
+        mask_path = MASKS_DIR / f"doc_{doc_id:03d}_mask.png"
+        cv2.imwrite(str(mask_path), mask)
+
+        split = split_map[doc_id]
+        records.append(
+            {
+                "doc_id": doc_id,
+                "image_path": str(orig_path.relative_to(ORIGINAL_DIR.parent.parent)),
+                "label": 0,
+                "category": "original",
+                "doc_type": doc_type,
+                "tamper_type": "none",
+                "mask_path": "",
+                "split": split,
+            }
+        )
+        records.append(
+            {
+                "doc_id": doc_id,
+                "image_path": str(forged_path.relative_to(FORGED_DIR.parent.parent)),
+                "label": 1,
+                "category": "forged",
+                "doc_type": doc_type,
+                "tamper_type": tamper_type,
+                "mask_path": str(mask_path.relative_to(MASKS_DIR.parent.parent)),
+                "split": split,
+            }
+        )
+
+    df = pd.DataFrame(records)
+    df.to_csv(METADATA_PATH, index=False)
+    print(f"[Dataset] Généré {len(df)} images ({num_originals} originaux, {num_originals} falsifiés) -> {METADATA_PATH}")
+    return df
+
+
+if __name__ == "__main__":
+    generate_dataset()

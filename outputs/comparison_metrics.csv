@@ -1,0 +1,5 @@
+Modèle,Famille,Accuracy,F1-score,Precision,Recall,AUC
+SVM,Machine Learning classique,0.8095,0.8182,0.7826,0.8571,0.8878
+Random Forest,Machine Learning classique,0.9048,0.9091,0.8696,0.9524,0.9728
+CNN,Deep Learning,0.6429,0.4444,1.0,0.2857,0.8095
+ResNet18 (Transfer Learning),Deep Learning,0.9762,0.9756,1.0,0.9524,1.0
