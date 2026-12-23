@@ -7,7 +7,7 @@ import pandas as pd
 from scipy.stats import kurtosis, skew
 from skimage.feature import graycomatrix, graycoprops, local_binary_pattern
 
-from src.config import BASE_DIR, FEATURES_PATH, METADATA_PATH, ensure_dirs
+from src.config import BASE_DIR, DOC_HEIGHT, DOC_WIDTH, FEATURES_PATH, METADATA_PATH, ensure_dirs
 
 
 def _extract_texture_features(gray: np.ndarray) -> Dict[str, float]:
@@ -124,10 +124,12 @@ def _extract_fourier_features(gray: np.ndarray) -> Dict[str, float]:
 
 
 def extract_image_features(image_path: Path) -> Dict[str, float]:
-    """Extrait l'ensemble des 4 familles de caractéristiques pour une image."""
+    """Extrait l'ensemble des 4 familles de caractéristiques pour une image normalisée en 512x512."""
     bgr = cv2.imread(str(image_path))
     if bgr is None:
         raise FileNotFoundError(f"Impossible de lire l'image : {image_path}")
+    if (bgr.shape[1], bgr.shape[0]) != (DOC_WIDTH, DOC_HEIGHT):
+        bgr = cv2.resize(bgr, (DOC_WIDTH, DOC_HEIGHT), interpolation=cv2.INTER_AREA)
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
 
     feats: Dict[str, float] = {}

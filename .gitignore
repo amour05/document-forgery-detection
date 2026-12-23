@@ -4,5 +4,7 @@ __pycache__/
 .pytest_cache/
 outputs/models/*.pt
 outputs/models/*.pkl
+data/real_originals/
+*.jpeg
 .DS_Store
 Thumbs.db

@@ -9,6 +9,7 @@ import pandas as pd
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from src.config import (
+    DATA_DIR,
     DOC_HEIGHT,
     DOC_WIDTH,
     FORGED_DIR,
@@ -19,6 +20,8 @@ from src.config import (
     RANDOM_SEED,
     ensure_dirs,
 )
+
+REAL_ORIGINALS_DIR = DATA_DIR / "real_originals"
 
 FIRST_NAMES = ["Amine", "Sara", "Youssef", "Nadia", "Karim", "Lina", "Omar", "Salma", "Mehdi", "Ines"]
 LAST_NAMES = ["Benali", "El Mansouri", "Tazi", "Berrada", "Chraibi", "Idrissi", "Alami", "Fassi", "Ziani", "Kettani"]
@@ -253,18 +256,68 @@ def _render_admin_form(rng: random.Random, np_rng: np.random.Generator) -> Tuple
     return img, regions
 
 
+def _render_diploma(rng: random.Random, np_rng: np.random.Generator) -> Tuple[Image.Image, Dict[str, Tuple[int, int, int, int]]]:
+    """Génère un diplôme officiel synthétique (bordures ornées, sceau, mentions, signatures)."""
+    img = Image.fromarray(_add_paper_texture(np_rng, DOC_WIDTH, DOC_HEIGHT))
+    draw = ImageDraw.Draw(img)
+
+    f_header = _get_font(15, bold=True)
+    f_title = _get_font(23, bold=True)
+    f_bold = _get_font(14, bold=True)
+    f_reg = _get_font(12, bold=False)
+    f_small = _get_font(10, bold=False)
+
+    # Bordures officielles dorées / bleu marine
+    draw.rectangle((14, 14, DOC_WIDTH - 14, DOC_HEIGHT - 14), outline=(28, 52, 94), width=4)
+    draw.rectangle((22, 22, DOC_WIDTH - 22, DOC_HEIGHT - 22), outline=(178, 142, 58), width=2)
+
+    draw.text((118, 42), "MINISTERE DE L'ENSEIGNEMENT SUPERIEUR", fill=(45, 55, 75), font=f_small)
+    draw.text((130, 62), "UNIVERSITE NATIONALE - DIPLOME", fill=(28, 52, 94), font=f_header)
+    draw.line((70, 90, DOC_WIDTH - 70, 90), fill=(178, 142, 58), width=2)
+
+    draw.text((130, 108), "DIPLOME DE MASTER", fill=(20, 42, 85), font=f_title)
+
+    person = f"{rng.choice(FIRST_NAMES)} {rng.choice(LAST_NAMES)}"
+    mention = rng.choice(["Tres Bien", "Bien", "Assez Bien"])
+    date_str = f"{rng.randint(1, 28):02d}/{rng.randint(6, 7):02d}/2026"
+    num_dip = f"DIP-2026-{rng.randint(10000, 99999)}"
+
+    draw.text((52, 160), "Le President de l'Universite certifie que :", fill=(30, 30, 30), font=f_reg)
+    draw.text((135, 195), f"M./Mme {person}", fill=(15, 35, 85), font=f_bold)
+    draw.text((52, 235), "A satisfait aux epreuves du Master Intelligence Artificielle", fill=(30, 30, 30), font=f_reg)
+    draw.text((52, 265), f"Delivre avec la mention : {mention}", fill=(25, 25, 25), font=f_bold)
+    draw.text((52, 298), f"Fait le {date_str}  |  N° Enregistrement : {num_dip}", fill=(55, 55, 55), font=f_small)
+
+    _draw_stamp(draw, 115, 405, "OFFICIEL", (165, 40, 40))
+    _draw_signature(draw, 315, 400, rng)
+    draw.text((315, 438), "Le Doyen / President", fill=(70, 70, 70), font=f_small)
+
+    regions = {
+        "amount": (50, 260, 340, 288),
+        "date": (80, 294, 210, 316),
+        "stamp": (75, 365, 155, 445),
+        "signature": (308, 382, 455, 430),
+        "row": (130, 190, 360, 222),
+        "empty": (190, 338, 380, 368),
+    }
+    return img, regions
+
+
 def _simulate_scan(img: Image.Image, rng: random.Random, np_rng: np.random.Generator) -> Image.Image:
-    """Simule une numérisation (légère rotation, bruit capteur, compression JPEG)."""
-    angle = rng.uniform(-1.0, 1.0)
-    bg_color = (245, 245, 245)
+    """Simule une numérisation ou photo (rotation, éclairage, bruit capteur, compression JPEG)."""
+    angle = rng.uniform(-1.2, 1.2)
+    bg_color = (242, 242, 242)
     rotated = img.rotate(angle, resample=Image.Resampling.BILINEAR, fillcolor=bg_color)
     arr = np.array(rotated, dtype=np.float32)
+    # Variation d'éclairage / contraste (simule photo smartphone / scan)
+    alpha = rng.uniform(0.92, 1.06)
+    beta = rng.uniform(-8.0, 8.0)
+    arr = arr * alpha + beta
     arr += np_rng.normal(0, 1.8, arr.shape).astype(np.float32)
     arr = np.clip(arr, 0, 255).astype(np.uint8)
     scanned = Image.fromarray(arr)
-    # Compression JPEG réaliste
     buf = io.BytesIO()
-    scanned.save(buf, format="JPEG", quality=rng.randint(82, 93))
+    scanned.save(buf, format="JPEG", quality=rng.randint(72, 93))
     buf.seek(0)
     return Image.open(buf).convert("RGB")
 
@@ -340,13 +393,25 @@ def generate_dataset(num_originals: int = NUM_ORIGINALS, seed: int = RANDOM_SEED
         ("facture", _render_invoice),
         ("attestation", _render_certificate),
         ("formulaire", _render_admin_form),
+        ("diplome", _render_diploma),
     ]
 
+    # Collecte d'éventuels documents réels locaux dans data/real_originals/
+    real_files: List[Path] = []
+    if REAL_ORIGINALS_DIR.exists():
+        real_files = sorted(
+            [p for p in REAL_ORIGINALS_DIR.iterdir() if p.suffix.lower() in {".jpg", ".jpeg", ".png"}]
+        )
+    # Chaque document réel génère 5 variantes (train/val/test) en restant dans la plage 200-300 images
+    n_real_variants = 5 * len(real_files)
+    n_synth = max(100, num_originals - n_real_variants)
+    total_pairs = n_synth + n_real_variants
+
     # Découpage stratifié par paire (doc_id) pour éviter toute fuite entre train/val/test
-    doc_ids = list(range(num_originals))
+    doc_ids = list(range(total_pairs))
     rng.shuffle(doc_ids)
-    n_train = int(0.70 * num_originals)
-    n_val = int(0.15 * num_originals)
+    n_train = int(0.70 * total_pairs)
+    n_val = int(0.15 * total_pairs)
     split_map: Dict[int, str] = {}
     for idx, d_id in enumerate(doc_ids):
         if idx < n_train:
@@ -357,10 +422,24 @@ def generate_dataset(num_originals: int = NUM_ORIGINALS, seed: int = RANDOM_SEED
             split_map[d_id] = "test"
 
     records: List[Dict[str, object]] = []
-    for doc_id in range(num_originals):
-        doc_type, renderer = renderers[doc_id % len(renderers)]
-        raw_img, regions = renderer(rng, np_rng)
-        orig_img = _simulate_scan(raw_img, rng, np_rng)
+    for doc_id in range(total_pairs):
+        if doc_id < n_synth:
+            doc_type, renderer = renderers[doc_id % len(renderers)]
+            raw_img, regions = renderer(rng, np_rng)
+            orig_img = _simulate_scan(raw_img, rng, np_rng)
+        else:
+            real_idx = (doc_id - n_synth) // 5
+            doc_type = "document_officiel_reel"
+            base_real = Image.open(real_files[real_idx]).convert("RGB").resize((DOC_WIDTH, DOC_HEIGHT), Image.Resampling.LANCZOS)
+            orig_img = _simulate_scan(base_real, rng, np_rng)
+            regions = {
+                "amount": (120, 220, 360, 255),
+                "date": (120, 320, 300, 350),
+                "stamp": (70, 350, 160, 440),
+                "signature": (300, 360, 450, 430),
+                "row": (90, 160, 390, 195),
+                "empty": (160, 270, 350, 310),
+            }
 
         # 50% des originaux subissent aussi une ré-enregistrement bénin (évite un biais trivial de double compression globale)
         orig_to_save = orig_img
@@ -410,7 +489,7 @@ def generate_dataset(num_originals: int = NUM_ORIGINALS, seed: int = RANDOM_SEED
 
     df = pd.DataFrame(records)
     df.to_csv(METADATA_PATH, index=False)
-    print(f"[Dataset] Généré {len(df)} images ({num_originals} originaux, {num_originals} falsifiés) -> {METADATA_PATH}")
+    print(f"[Dataset] Généré {len(df)} images ({total_pairs} originaux, {total_pairs} falsifiés) -> {METADATA_PATH}")
     return df
 
 

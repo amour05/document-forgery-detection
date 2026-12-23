@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Tuple
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from sklearn.calibration import CalibratedClassifierCV
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import (
     accuracy_score,
@@ -51,7 +52,14 @@ def _select_best_svm(
             pipe = Pipeline(
                 [
                     ("scaler", StandardScaler()),
-                    ("svm", SVC(C=c_val, kernel=kernel, probability=True, random_state=RANDOM_SEED)),
+                    (
+                        "svm",
+                        CalibratedClassifierCV(
+                            SVC(C=c_val, kernel=kernel, random_state=RANDOM_SEED),
+                            cv=3,
+                            ensemble=False,
+                        ),
+                    ),
                 ]
             )
             pipe.fit(X_train, y_train)
