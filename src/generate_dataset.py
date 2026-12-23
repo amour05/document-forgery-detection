@@ -458,7 +458,7 @@ def generate_dataset(num_originals: int = NUM_ORIGINALS, seed: int = RANDOM_SEED
             else:
                 orig_img = _simulate_scan(base_real, rng, np_rng)
             # Définit les coordonnées (x1, y1, x2, y2) des zones cibles pour les futures falsifications
-    regions = {
+            regions = {
                 "amount": (120, 220, 360, 255),
                 "date": (120, 320, 300, 350),
                 "stamp": (70, 350, 160, 440),
