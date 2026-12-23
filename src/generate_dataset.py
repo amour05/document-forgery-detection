@@ -318,6 +318,83 @@ def _render_diploma(rng: random.Random, np_rng: np.random.Generator) -> Tuple[Im
     return img, regions
 
 
+def _render_cv(rng: random.Random, np_rng: np.random.Generator) -> Tuple[Image.Image, Dict[str, Tuple[int, int, int, int]]]:
+    """Génère un CV synthétique (colonne latérale, photo, expériences, formation, compétences)."""
+    img = Image.fromarray(_add_paper_texture(np_rng, DOC_WIDTH, DOC_HEIGHT))
+    draw = ImageDraw.Draw(img)
+
+    f_name = _get_font(18, bold=True)
+    f_section = _get_font(13, bold=True)
+    f_bold = _get_font(11, bold=True)
+    f_small = _get_font(9, bold=False)
+
+    # Palette de couleur aléatoire pour la colonne latérale du CV
+    accent = rng.choice([(32, 58, 96), (42, 82, 72), (65, 52, 92), (45, 55, 65)])
+    draw.rectangle((0, 0, 165, DOC_HEIGHT), fill=accent)
+
+    # Avatar / photo de profil simulée
+    draw.ellipse((42, 26, 122, 106), fill=(220, 225, 232), outline=(255, 255, 255), width=2)
+    draw.ellipse((67, 42, 97, 72), fill=(150, 160, 175))
+    draw.chord((52, 74, 112, 112), start=180, end=360, fill=(150, 160, 175))
+
+    person = f"{rng.choice(FIRST_NAMES)} {rng.choice(LAST_NAMES)}"
+    role = rng.choice(["Ingenieur IA & Data", "Developpeur Full-Stack", "Analyste Cybersecurite", "Chef de Projet IT"])
+    skills = rng.sample(["Python", "PyTorch", "SQL", "Docker", "Machine Learning", "React", "Git", "Linux"], 5)
+
+    # Colonne gauche : Contact & Compétences
+    draw.text((16, 128), "CONTACT", fill=(235, 240, 250), font=f_bold)
+    draw.line((16, 144, 148, 144), fill=(180, 195, 215), width=1)
+    draw.text((16, 152), f"Tel: +212 6{rng.randint(10,99)} {rng.randint(100,999)} {rng.randint(10,99)}", fill=(220, 228, 238), font=f_small)
+    draw.text((16, 168), f"{person.lower().replace(' ', '.')}@mail.com", fill=(220, 228, 238), font=f_small)
+    draw.text((16, 184), "Rabat / Casablanca", fill=(220, 228, 238), font=f_small)
+
+    draw.text((16, 220), "COMPETENCES", fill=(235, 240, 250), font=f_bold)
+    draw.line((16, 236, 148, 236), fill=(180, 195, 215), width=1)
+    for idx, sk in enumerate(skills):
+        sy = 248 + idx * 28
+        draw.text((16, sy), f"- {sk}", fill=(235, 240, 248), font=f_small)
+        draw.rectangle((16, sy + 13, 145, sy + 18), fill=(80, 95, 115))
+        draw.rectangle((16, sy + 13, rng.randint(90, 142), sy + 18), fill=(215, 225, 240))
+
+    # Colonne droite : En-tête, Expériences & Formation
+    draw.text((185, 30), person.upper(), fill=(20, 35, 65), font=f_name)
+    draw.text((185, 55), role, fill=accent, font=f_bold)
+    draw.line((185, 76, DOC_WIDTH - 20, 76), fill=accent, width=2)
+
+    draw.text((185, 92), "EXPERIENCES PROFESSIONNELLES", fill=accent, font=f_section)
+    exp1_co = rng.choice(COMPANIES)
+    exp2_co = rng.choice(COMPANIES)
+    draw.text((185, 116), f"2024 - 2026 | {exp1_co}", fill=(25, 25, 25), font=f_bold)
+    draw.text((185, 132), "- Conception de modeles predictifs et pipelines NLP", fill=(55, 55, 55), font=f_small)
+    draw.text((185, 146), "- Deploiement d'API et automatisation de tests", fill=(55, 55, 55), font=f_small)
+
+    draw.text((185, 174), f"2022 - 2024 | {exp2_co}", fill=(25, 25, 25), font=f_bold)
+    draw.text((185, 190), "- Analyse de donnees et tableaux de bord decisionnels", fill=(55, 55, 55), font=f_small)
+    draw.text((185, 204), "- Collaboration agile et revue de code", fill=(55, 55, 55), font=f_small)
+
+    draw.text((185, 240), "FORMATION", fill=accent, font=f_section)
+    draw.line((185, 258, DOC_WIDTH - 20, 258), fill=(180, 185, 195), width=1)
+    draw.text((185, 268), "2021 - 2023 | Master Intelligence Artificielle", fill=(25, 25, 25), font=f_bold)
+    draw.text((185, 284), "Universite Nationale des Sciences", fill=(55, 55, 55), font=f_small)
+    draw.text((185, 308), "2018 - 2021 | Licence Informatique", fill=(25, 25, 25), font=f_bold)
+    draw.text((185, 324), "Faculte des Sciences et Techniques", fill=(55, 55, 55), font=f_small)
+
+    draw.text((185, 362), "LANGUES", fill=accent, font=f_section)
+    draw.line((185, 380, DOC_WIDTH - 20, 380), fill=(180, 185, 195), width=1)
+    draw.text((185, 390), "Francais (Courant)  |  Anglais (Technique)  |  Arabe (Natif)", fill=(45, 45, 45), font=f_small)
+
+    # Zones cibles pour les falsifications sur CV
+    regions = {
+        "amount": (182, 264, 440, 286),
+        "date": (182, 112, 345, 132),
+        "stamp": (40, 24, 125, 108),
+        "signature": (185, 386, 460, 412),
+        "row": (182, 170, 380, 192),
+        "empty": (210, 425, 410, 465),
+    }
+    return img, regions
+
+
 def _simulate_scan(img: Image.Image, rng: random.Random, np_rng: np.random.Generator) -> Image.Image:
     """Simule une numérisation ou photo (rotation, éclairage, bruit capteur, compression JPEG)."""
     angle = rng.uniform(-1.2, 1.2)
@@ -413,6 +490,7 @@ def generate_dataset(num_originals: int = NUM_ORIGINALS, seed: int = RANDOM_SEED
         ("attestation", _render_certificate),
         ("formulaire", _render_admin_form),
         ("diplome", _render_diploma),
+        ("cv", _render_cv),
     ]
 
     # Collecte d'éventuels documents réels locaux dans data/real_originals/
