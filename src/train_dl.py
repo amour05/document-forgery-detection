@@ -1,5 +1,6 @@
 """Entraînement et évaluation des modèles Deep Learning : CNN personnalisé et ResNet-18 (Transfer Learning)."""
 
+import io
 import json
 import random
 from pathlib import Path
@@ -24,6 +25,23 @@ def _set_seed(seed: int = RANDOM_SEED) -> None:
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
+
+
+class _RandomJPEGCompression:
+    """Applique une re-compression JPEG aléatoire (simule des scans/exports hétérogènes)."""
+
+    def __init__(self, p: float = 0.3, quality_range: Tuple[int, int] = (65, 95)) -> None:
+        self.p = p
+        self.quality_range = quality_range
+
+    def __call__(self, img: Image.Image) -> Image.Image:
+        if random.random() >= self.p:
+            return img
+        buf = io.BytesIO()
+        quality = random.randint(self.quality_range[0], self.quality_range[1])
+        img.save(buf, format="JPEG", quality=quality)
+        buf.seek(0)
+        return Image.open(buf).convert("RGB")
 
 
 class DocumentDataset(Dataset):
@@ -217,17 +235,39 @@ def train_deep_learning(metadata_path: Path = METADATA_PATH) -> Dict[str, Dict[s
 
     df = pd.read_csv(metadata_path)
     # Normalisation standard ImageNet pour les réseaux convolutifs
-    tfm = transforms.Compose(
+    norm = transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
+
+    # Data Augmentation uniquement sur l'entraînement pour limiter la mémorisation des gabarits
+    train_tfm = transforms.Compose(
         [
+            _RandomJPEGCompression(p=0.3, quality_range=(65, 95)),
             transforms.Resize((DL_IMG_SIZE, DL_IMG_SIZE)),
+            transforms.RandomAffine(
+                degrees=3,
+                translate=(0.03, 0.03),
+                scale=(0.95, 1.05),
+                fill=(245, 245, 245),
+            ),
+            transforms.RandomHorizontalFlip(p=0.25),
+            transforms.ColorJitter(brightness=0.12, contrast=0.12, saturation=0.10, hue=0.03),
+            transforms.RandomApply([transforms.GaussianBlur(kernel_size=3, sigma=(0.1, 0.8))], p=0.2),
             transforms.ToTensor(),
-            transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+            norm,
         ]
     )
 
-    train_ds = DocumentDataset(df[df["split"] == "train"], tfm)
-    val_ds = DocumentDataset(df[df["split"] == "val"], tfm)
-    test_ds = DocumentDataset(df[df["split"] == "test"], tfm)
+    # Prétraitement déterministe pour la validation et le test
+    eval_tfm = transforms.Compose(
+        [
+            transforms.Resize((DL_IMG_SIZE, DL_IMG_SIZE)),
+            transforms.ToTensor(),
+            norm,
+        ]
+    )
+
+    train_ds = DocumentDataset(df[df["split"] == "train"], train_tfm)
+    val_ds = DocumentDataset(df[df["split"] == "val"], eval_tfm)
+    test_ds = DocumentDataset(df[df["split"] == "test"], eval_tfm)
 
     train_loader = DataLoader(train_ds, batch_size=16, shuffle=True)
     val_loader = DataLoader(val_ds, batch_size=16, shuffle=False)
@@ -240,7 +280,7 @@ def train_deep_learning(metadata_path: Path = METADATA_PATH) -> Dict[str, Dict[s
         train_loader,
         val_loader,
         test_loader,
-        epochs=10,
+        epochs=12,
         lr=1e-3,
         ckpt_path=MODELS_DIR / "cnn_best.pt",
         device=device,
@@ -253,7 +293,7 @@ def train_deep_learning(metadata_path: Path = METADATA_PATH) -> Dict[str, Dict[s
         train_loader,
         val_loader,
         test_loader,
-        epochs=8,
+        epochs=10,
         lr=3e-4,
         ckpt_path=MODELS_DIR / "resnet18_best.pt",
         device=device,

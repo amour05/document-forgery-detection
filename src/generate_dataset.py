@@ -420,6 +420,8 @@ def _apply_tampering(
     tamper_type: str,
     rng: random.Random,
     np_rng: np.random.Generator,
+    apply_jpeg_pass: bool = True,
+    jpeg_quality: int = 82,
 ) -> Tuple[Image.Image, np.ndarray]:
     """Applique une falsification artificielle et retourne l'image + masque binaire."""
     forged = orig_img.copy()
@@ -472,11 +474,113 @@ def _apply_tampering(
         forged.paste(forged_part, (x1 - 4, y1 - 4))
         mask[y1:y2, x1:x2] = 255
 
-    # Re-compression JPEG (double compression typique d'une falsification)
-    buf = io.BytesIO()
-    forged.save(buf, format="JPEG", quality=rng.randint(72, 85))
-    buf.seek(0)
-    return Image.open(buf).convert("RGB"), mask
+    # Re-compression JPEG symétrique (identique à celle de l'original) si la paire est en JPEG
+    if apply_jpeg_pass:
+        buf = io.BytesIO()
+        forged.save(buf, format="JPEG", quality=jpeg_quality)
+        buf.seek(0)
+        return Image.open(buf).convert("RGB"), mask
+    return forged, mask
+
+
+def _box_iou(a: Tuple[int, int, int, int], b: Tuple[int, int, int, int]) -> float:
+    """Calcule l'IoU entre deux boîtes (x1, y1, x2, y2) pour éviter le chevauchement."""
+    ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+    ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+    inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+    if inter == 0:
+        return 0.0
+    area_a = (a[2] - a[0]) * (a[3] - a[1])
+    area_b = (b[2] - b[0]) * (b[3] - b[1])
+    return inter / max(1, area_a + area_b - inter)
+
+
+def _rank_windows_by_energy(
+    energy: np.ndarray,
+    box_w: int,
+    box_h: int,
+    step: int = 24,
+    margin: int = 16,
+    descending: bool = True,
+) -> List[Tuple[float, Tuple[int, int, int, int]]]:
+    """Classe des fenêtres candidates selon leur densité de contours/texte (Sobel)."""
+    h, w = energy.shape
+    candidates: List[Tuple[float, Tuple[int, int, int, int]]] = []
+    # Image intégrale pour évaluer chaque fenêtre en O(1)
+    integral = cv2.integral(energy)
+    for y1 in range(margin, max(margin + 1, h - margin - box_h + 1), step):
+        y2 = y1 + box_h
+        for x1 in range(margin, max(margin + 1, w - margin - box_w + 1), step):
+            x2 = x1 + box_w
+            s = integral[y2, x2] - integral[y1, x2] - integral[y2, x1] + integral[y1, x1]
+            score = float(s / (box_w * box_h))
+            candidates.append((score, (x1, y1, x2, y2)))
+    candidates.sort(key=lambda item: item[0], reverse=descending)
+    return candidates
+
+
+def _pick_distinct_boxes(
+    ranked: List[Tuple[float, Tuple[int, int, int, int]]],
+    count: int,
+    rng: random.Random,
+    pool_size: int = 20,
+    max_iou: float = 0.2,
+    exclude: List[Tuple[int, int, int, int]] | None = None,
+) -> List[Tuple[int, int, int, int]]:
+    """Choisit aléatoirement `count` boîtes parmi les meilleures sans fort chevauchement."""
+    pool = [box for _, box in ranked[: min(pool_size, len(ranked))]]
+    rng.shuffle(pool)
+    chosen: List[Tuple[int, int, int, int]] = []
+    blocked = list(exclude) if exclude else []
+    for box in pool:
+        if all(_box_iou(box, b) <= max_iou for b in blocked):
+            chosen.append(box)
+            blocked.append(box)
+            if len(chosen) == count:
+                return chosen
+    # Complète si le document est très dense ou petit
+    for _, box in ranked:
+        if box not in chosen:
+            chosen.append(box)
+            if len(chosen) == count:
+                break
+    return chosen
+
+
+def _detect_real_regions(img: Image.Image, rng: random.Random) -> Dict[str, Tuple[int, int, int, int]]:
+    """Détecte dynamiquement des zones avec contenu (texte/logo) et une zone vide sur un document réel."""
+    gray = cv2.cvtColor(np.array(img), cv2.COLOR_RGB2GRAY)
+    # Gradient de Sobel : insensible à la couleur du fond (marche sur texte noir/blanc ou coloré)
+    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+    energy = np.hypot(gx, gy)
+
+    # 3 zones horizontales contenant du contenu réel (montant, date, ligne source)
+    text_ranked = _rank_windows_by_energy(energy, box_w=150, box_h=30, step=20, margin=16, descending=True)
+    text_boxes = _pick_distinct_boxes(text_ranked, count=3, rng=rng, pool_size=24, max_iou=0.15)
+    amount_box, date_box, row_box = text_boxes
+
+    # 2 zones carrées denses pour la suppression d'élément (tampon/logo/signature)
+    stamp_ranked = _rank_windows_by_energy(energy, box_w=84, box_h=84, step=24, margin=16, descending=True)
+    stamp_boxes = _pick_distinct_boxes(
+        stamp_ranked, count=2, rng=rng, pool_size=18, max_iou=0.2, exclude=text_boxes
+    )
+    stamp_box, signature_box = stamp_boxes
+
+    # 1 zone calme/peu chargée pour l'ajout d'un faux tampon
+    empty_ranked = _rank_windows_by_energy(energy, box_w=92, box_h=92, step=24, margin=16, descending=False)
+    empty_box = _pick_distinct_boxes(
+        empty_ranked, count=1, rng=rng, pool_size=20, max_iou=0.1, exclude=text_boxes + stamp_boxes
+    )[0]
+
+    return {
+        "amount": amount_box,
+        "date": date_box,
+        "stamp": stamp_box,
+        "signature": signature_box,
+        "row": row_box,
+        "empty": empty_box,
+    }
 
 
 def generate_dataset(num_originals: int = NUM_ORIGINALS, seed: int = RANDOM_SEED) -> pd.DataFrame:
@@ -505,26 +609,70 @@ def generate_dataset(num_originals: int = NUM_ORIGINALS, seed: int = RANDOM_SEED
     n_synth = max(90, num_originals - n_real_variants)
     total_pairs = n_synth + n_real_variants
 
-    # Découpage stratifié par paire (doc_id) pour éviter toute fuite entre train/val/test
-    doc_ids = list(range(total_pairs))
-    rng.shuffle(doc_ids)
-    n_train = int(0.70 * total_pairs)
-    n_val = int(0.15 * total_pairs)
+    # Découpage par document source (évite toute fuite entre train/val/test)
+    # 1. Documents synthétiques : chaque paire (doc_id) est un groupe indépendant (70/15/15)
+    synth_ids = list(range(n_synth))
+    rng.shuffle(synth_ids)
+    n_synth_train = int(0.70 * n_synth)
+    n_synth_val = int(0.15 * n_synth)
     split_map: Dict[int, str] = {}
-    for idx, d_id in enumerate(doc_ids):
-        if idx < n_train:
+    group_map: Dict[int, str] = {}
+    for idx, d_id in enumerate(synth_ids):
+        if idx < n_synth_train:
             split_map[d_id] = "train"
-        elif idx < n_train + n_val:
+        elif idx < n_synth_train + n_synth_val:
             split_map[d_id] = "val"
         else:
             split_map[d_id] = "test"
+        group_map[d_id] = f"synth_{d_id:03d}"
+
+    # 2. Documents réels : toutes les variantes d'un même fichier source restent dans le même split
+    n_real = len(real_files)
+    if n_real > 0:
+        real_indices = list(range(n_real))
+        rng.shuffle(real_indices)
+        if n_real == 1:
+            real_split_by_idx = {real_indices[0]: "train"}
+            print("[Dataset] Attention : 1 seul document réel trouvé -> placé en train (ajoutez >=3 documents pour couvrir train/val/test sans fuite).")
+        elif n_real == 2:
+            real_split_by_idx = {real_indices[0]: "train", real_indices[1]: "test"}
+            print("[Dataset] Note : 2 documents réels trouvés -> 1 en train, 1 en test (aucune fuite entre splits).")
+        else:
+            n_real_val = max(1, round(0.15 * n_real))
+            n_real_test = max(1, round(0.15 * n_real))
+            n_real_train = n_real - n_real_val - n_real_test
+            real_split_by_idx = {}
+            for pos, r_idx in enumerate(real_indices):
+                if pos < n_real_train:
+                    real_split_by_idx[r_idx] = "train"
+                elif pos < n_real_train + n_real_val:
+                    real_split_by_idx[r_idx] = "val"
+                else:
+                    real_split_by_idx[r_idx] = "test"
+
+        for r_idx in range(n_real):
+            r_split = real_split_by_idx[r_idx]
+            r_group = f"real_{r_idx:02d}_{real_files[r_idx].stem}"
+            for v in range(variants_per_real):
+                d_id = n_synth + r_idx * variants_per_real + v
+                split_map[d_id] = r_split
+                group_map[d_id] = r_group
+
+    # Nettoie les anciens fichiers générés pour éviter tout mélange .jpg / .png périmé
+    for folder in (ORIGINAL_DIR, FORGED_DIR, MASKS_DIR):
+        for old_file in folder.glob("doc_*"):
+            if old_file.is_file():
+                old_file.unlink()
 
     records: List[Dict[str, object]] = []
     for doc_id in range(total_pairs):
+        # Mélange symétrique : ~35% documents numériques nets, ~65% numérisés/scannés
+        is_digital = rng.random() < 0.35
         if doc_id < n_synth:
             doc_type, renderer = renderers[doc_id % len(renderers)]
             raw_img, regions = renderer(rng, np_rng)
-            orig_img = _simulate_scan(raw_img, rng, np_rng)
+            orig_img = raw_img if is_digital else _simulate_scan(raw_img, rng, np_rng)
+            acquisition = "digital" if is_digital else "scanned"
         else:
             variant_num = doc_id - n_synth
             real_idx = variant_num // variants_per_real
@@ -533,47 +681,69 @@ def generate_dataset(num_originals: int = NUM_ORIGINALS, seed: int = RANDOM_SEED
             # Garde des variantes nettes (non pivotées) + des variantes légèrement numérisées
             if variant_num % 2 == 0:
                 orig_img = base_real
+                acquisition = "digital"
+                is_digital = True
             else:
                 orig_img = _simulate_scan(base_real, rng, np_rng)
-            # Définit les coordonnées (x1, y1, x2, y2) des zones cibles pour les futures falsifications
-            regions = {
-                "amount": (120, 220, 360, 255),
-                "date": (120, 320, 300, 350),
-                "stamp": (70, 350, 160, 440),
-                "signature": (300, 360, 450, 430),
-                "row": (90, 160, 390, 195),
-                "empty": (160, 270, 350, 310),
-            }
+                acquisition = "scanned"
+                is_digital = False
+            # Détecte dynamiquement les zones de contenu (texte/logo) et une zone vide du document réel
+            regions = _detect_real_regions(orig_img, rng)
 
-        # 50% des originaux subissent aussi une ré-enregistrement bénin (évite un biais trivial de double compression globale)
+        # Format identique pour l'original et le falsifié d'une même paire (aucun biais PNG vs JPEG)
+        save_as_png = is_digital and (rng.random() < 0.70)
+        ext = ".png" if save_as_png else ".jpg"
+        inter_q = rng.randint(75, 90)
+        final_q = rng.randint(78, 92)
+
+        # Pipeline de sauvegarde 100% symétrique (élimine le biais de double compression globale)
         orig_to_save = orig_img
-        if rng.random() < 0.5:
+        if not save_as_png:
             buf_orig = io.BytesIO()
-            orig_img.save(buf_orig, format="JPEG", quality=rng.randint(76, 90))
+            orig_img.save(buf_orig, format="JPEG", quality=inter_q)
             buf_orig.seek(0)
             orig_to_save = Image.open(buf_orig).convert("RGB")
 
-        orig_path = ORIGINAL_DIR / f"doc_{doc_id:03d}_orig.jpg"
-        orig_to_save.save(orig_path, quality=rng.randint(78, 92))
+        orig_path = ORIGINAL_DIR / f"doc_{doc_id:03d}_orig{ext}"
+        if save_as_png:
+            orig_to_save.save(orig_path, format="PNG")
+        else:
+            orig_to_save.save(orig_path, format="JPEG", quality=final_q)
 
         tamper_type = TAMPER_TYPES[doc_id % len(TAMPER_TYPES)]
-        forged_img, mask = _apply_tampering(orig_img, regions, tamper_type, rng, np_rng)
+        forged_img, mask = _apply_tampering(
+            orig_img,
+            regions,
+            tamper_type,
+            rng,
+            np_rng,
+            apply_jpeg_pass=not save_as_png,
+            jpeg_quality=inter_q,
+        )
 
-        forged_path = FORGED_DIR / f"doc_{doc_id:03d}_forged_{tamper_type}.jpg"
-        forged_img.save(forged_path, quality=rng.randint(78, 92))
+        forged_path = FORGED_DIR / f"doc_{doc_id:03d}_forged_{tamper_type}{ext}"
+        if save_as_png:
+            forged_img.save(forged_path, format="PNG")
+        else:
+            forged_img.save(forged_path, format="JPEG", quality=final_q)
 
         mask_path = MASKS_DIR / f"doc_{doc_id:03d}_mask.png"
         cv2.imwrite(str(mask_path), mask)
 
         split = split_map[doc_id]
+        source_group = group_map[doc_id]
+        file_fmt = "png" if save_as_png else "jpg"
         records.append(
             {
                 "doc_id": doc_id,
+                "source_group": source_group,
                 "image_path": str(orig_path.relative_to(ORIGINAL_DIR.parent.parent)),
                 "label": 0,
                 "category": "original",
                 "doc_type": doc_type,
                 "tamper_type": "none",
+                "acquisition": acquisition,
+                "format": file_fmt,
                 "mask_path": "",
                 "split": split,
             }
@@ -581,11 +751,14 @@ def generate_dataset(num_originals: int = NUM_ORIGINALS, seed: int = RANDOM_SEED
         records.append(
             {
                 "doc_id": doc_id,
+                "source_group": source_group,
                 "image_path": str(forged_path.relative_to(FORGED_DIR.parent.parent)),
                 "label": 1,
                 "category": "forged",
                 "doc_type": doc_type,
                 "tamper_type": tamper_type,
+                "acquisition": acquisition,
+                "format": file_fmt,
                 "mask_path": str(mask_path.relative_to(MASKS_DIR.parent.parent)),
                 "split": split,
             }
