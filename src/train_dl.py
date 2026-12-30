@@ -80,7 +80,7 @@ class SimpleCNN(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = self.features(x)
-        return self.classifier(x).squeeze(-1)
+        return self.classifier(x).view(-1)
 
 
 def _build_resnet18() -> nn.Module:
@@ -115,7 +115,7 @@ def _evaluate_loader(model: nn.Module, loader: DataLoader, device: torch.device)
     with torch.no_grad():
         for x, y in loader:
             x, y = x.to(device), y.to(device)
-            logits = model(x).squeeze(-1)
+            logits = model(x).view(-1)
             loss = criterion(logits, y)
             total_loss += float(loss.item()) * len(y)
             probs.extend(torch.sigmoid(logits).cpu().numpy().tolist())
@@ -152,7 +152,7 @@ def _train_model(
         for x, y in train_loader:
             x, y = x.to(device), y.to(device)
             optimizer.zero_grad()          # Réinitialise les gradients
-            logits = model(x).squeeze(-1)  # Passage avant
+            logits = model(x).view(-1)     # Passage avant
             loss = criterion(logits, y)    # Calcul de la perte BCE
             loss.backward()                # Rétropropagation
             optimizer.step()               # Mise à jour des poids
@@ -229,7 +229,7 @@ def train_deep_learning(metadata_path: Path = METADATA_PATH) -> Dict[str, Dict[s
     val_ds = DocumentDataset(df[df["split"] == "val"], tfm)
     test_ds = DocumentDataset(df[df["split"] == "test"], tfm)
 
-    train_loader = DataLoader(train_ds, batch_size=16, shuffle=True)
+    train_loader = DataLoader(train_ds, batch_size=16, shuffle=True, drop_last=(len(train_ds) % 16 == 1))
     val_loader = DataLoader(val_ds, batch_size=16, shuffle=False)
     test_loader = DataLoader(test_ds, batch_size=16, shuffle=False)
 
