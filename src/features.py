@@ -179,6 +179,23 @@ def _extract_local_forensic_features(bgr: np.ndarray, gray: np.ndarray) -> Dict[
         feats[f"for_{name}_p99_med"] = float(np.percentile(blk, 99) / med)
         feats[f"for_{name}_min_med"] = float(np.min(blk) / med)
         feats[f"for_{name}_zmax"] = float((np.max(blk) - med) / mad)
+
+    # Cartes forensiques dilatées (512x512) -> Texture, Contours, Fourier sur ELA & Passe-haut
+    ela_u8 = cv2.resize(np.clip(cv2.dilate(ela, np.ones((7, 7), np.uint8)) * 12.0, 0, 255).astype(np.uint8), (DOC_WIDTH, DOC_HEIGHT), interpolation=cv2.INTER_AREA)
+    hp_u8 = cv2.resize(np.clip(cv2.dilate(hp, np.ones((7, 7), np.uint8)) * 8.0, 0, 255).astype(np.uint8), (DOC_WIDTH, DOC_HEIGHT), interpolation=cv2.INTER_AREA)
+    for map_name, fmap in [("ela_map", ela_u8), ("hp_map", hp_u8)]:
+        feats[f"for_{map_name}_mean"] = float(np.mean(fmap))
+        feats[f"for_{map_name}_std"] = float(np.std(fmap))
+        feats[f"for_{map_name}_p95"] = float(np.percentile(fmap, 95))
+        feats[f"for_{map_name}_p99"] = float(np.percentile(fmap, 99))
+        feats[f"for_{map_name}_hot30"] = float(np.mean(fmap > 30))
+        feats[f"for_{map_name}_hot80"] = float(np.mean(fmap > 80))
+        for k_t, v_t in _extract_texture_features(fmap).items():
+            feats[f"for_{map_name}_{k_t}"] = v_t
+        for k_c, v_c in _extract_contour_features(fmap).items():
+            feats[f"for_{map_name}_{k_c}"] = v_c
+        for k_f, v_f in _extract_fourier_features(fmap).items():
+            feats[f"for_{map_name}_{k_f}"] = v_f
     return feats
 
 
