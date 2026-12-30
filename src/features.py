@@ -5,12 +5,14 @@
 4. Caractéristiques fréquentielles (Transformée de Fourier 2D)
 """
 
+import io
 from pathlib import Path
 from typing import Dict, List
 
 import cv2
 import numpy as np
 import pandas as pd
+from PIL import Image
 from scipy.stats import kurtosis, skew
 from skimage.feature import graycomatrix, graycoprops, local_binary_pattern
 
@@ -148,18 +150,56 @@ def _extract_fourier_features(gray: np.ndarray) -> Dict[str, float]:
     return feats
 
 
+def _extract_local_forensic_features(bgr: np.ndarray, gray: np.ndarray) -> Dict[str, float]:
+    """Extrait des statistiques d'anomalies locales sur grille 32x32 à résolution native."""
+    feats: Dict[str, float] = {}
+    h, w = gray.shape
+    gh, gw = max(1, h // 32), max(1, w // 32)
+    g32 = gray.astype(np.float32)
+
+    # 1. Résidu passe-haut (filtre médian) -> détecte les zones lissées (effacement) ou ajoutées
+    hp = np.abs(g32 - cv2.medianBlur(gray, 5).astype(np.float32))
+    # 2. Laplacien local -> discontinuités de contours / bordures collées
+    lap = np.abs(cv2.Laplacian(g32, cv2.CV_32F))
+    # 3. Résidu chromatique R - G
+    rg = np.abs(cv2.Laplacian(bgr[:, :, 2].astype(np.float32) - bgr[:, :, 1].astype(np.float32), cv2.CV_32F))
+    # 4. Carte ELA (Error Level Analysis) à la résolution native (Q=85)
+    rgb_pil = Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+    buf = io.BytesIO()
+    rgb_pil.save(buf, format="JPEG", quality=85)
+    buf.seek(0)
+    resaved = np.array(Image.open(buf).convert("RGB"), dtype=np.float32)
+    ela = np.abs(bgr[:, :, ::-1].astype(np.float32) - resaved).mean(axis=2)
+
+    for name, m in [("hp", hp), ("lap", lap), ("rg", rg), ("ela", ela)]:
+        blk = m[: gh * 32, : gw * 32].reshape(32, gh, 32, gw).mean(axis=(1, 3)).ravel()
+        med = float(np.median(blk)) + 1e-6
+        mad = float(np.median(np.abs(blk - med))) + 1e-6
+        feats[f"for_{name}_max_med"] = float(np.max(blk) / med)
+        feats[f"for_{name}_p99_med"] = float(np.percentile(blk, 99) / med)
+        feats[f"for_{name}_min_med"] = float(np.min(blk) / med)
+        feats[f"for_{name}_zmax"] = float((np.max(blk) - med) / mad)
+    return feats
+
+
 def extract_image_features(image_path: Path) -> Dict[str, float]:
-    """Extrait l'ensemble des 4 familles de caractéristiques pour une image normalisée en 512x512."""
-    bgr = cv2.imread(str(image_path))
-    if bgr is None:
+    """Extrait l'ensemble des caractéristiques (forensiques natives + 4 familles standardisées)."""
+    bgr_native = cv2.imread(str(image_path))
+    if bgr_native is None:
         raise FileNotFoundError(f"Impossible de lire l'image : {image_path}")
-    # Normalise la résolution en 512x512 pour garantir la cohérence d'échelle des descripteurs
-    if (bgr.shape[1], bgr.shape[0]) != (DOC_WIDTH, DOC_HEIGHT):
-        bgr = cv2.resize(bgr, (DOC_WIDTH, DOC_HEIGHT), interpolation=cv2.INTER_AREA)
+    gray_native = cv2.cvtColor(bgr_native, cv2.COLOR_BGR2GRAY)
+
+    # Descripteurs forensiques calculés AVANT redimensionnement pour préserver les micro-retouches
+    feats: Dict[str, float] = {}
+    feats.update(_extract_local_forensic_features(bgr_native, gray_native))
+
+    # Normalise la résolution en 512x512 pour les 4 familles globales
+    if (bgr_native.shape[1], bgr_native.shape[0]) != (DOC_WIDTH, DOC_HEIGHT):
+        bgr = cv2.resize(bgr_native, (DOC_WIDTH, DOC_HEIGHT), interpolation=cv2.INTER_AREA)
+    else:
+        bgr = bgr_native
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
 
-    # Agrège les 4 familles dans un dictionnaire unique (77 descripteurs)
-    feats: Dict[str, float] = {}
     feats.update(_extract_texture_features(gray))
     feats.update(_extract_contour_features(gray))
     feats.update(_extract_histogram_features(bgr, gray))
@@ -187,7 +227,7 @@ def extract_all_features(metadata_path: Path = METADATA_PATH, output_path: Path 
 
     df = pd.DataFrame(rows)
     df.to_csv(output_path, index=False)
-    feature_cols = [c for c in df.columns if c.startswith(("tex_", "cnt_", "hist_", "fft_"))]
+    feature_cols = [c for c in df.columns if c.startswith(("for_", "tex_", "cnt_", "hist_", "fft_"))]
     print(f"[Features] {len(feature_cols)} caractéristiques extraites pour {len(df)} images -> {output_path}")
     return df
 

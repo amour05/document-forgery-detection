@@ -13,7 +13,7 @@ from PIL import Image
 from torchvision import transforms
 
 from src.config import BASE_DIR, DL_IMG_SIZE, METADATA_PATH, MODELS_DIR, VIS_DIR, ensure_dirs
-from src.train_dl import _build_resnet18
+from src.train_dl import _build_resnet18, make_forensic_rgb
 
 
 def compute_ela_map(image_path: Path, quality: int = 90) -> np.ndarray:
@@ -54,16 +54,16 @@ def compute_resnet_gradcam(model: torch.nn.Module, img_path: Path, device: torch
     h1 = target_layer.register_forward_hook(fwd_hook)
     h2 = target_layer.register_full_backward_hook(bwd_hook)
 
-    # Prétraitement identique à celui de l'entraînement ResNet-18
+    # Prétraitement forensique identique à celui de l'entraînement ResNet-18
     tfm = transforms.Compose(
         [
-            transforms.Resize((DL_IMG_SIZE, DL_IMG_SIZE)),
             transforms.ToTensor(),
             transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
         ]
     )
     img = Image.open(img_path).convert("RGB")
-    x = tfm(img).unsqueeze(0).to(device)  # Ajoute la dimension batch (1, 3, 224, 224)
+    forensic_img = make_forensic_rgb(img_path, DL_IMG_SIZE)
+    x = tfm(forensic_img).unsqueeze(0).to(device)
 
     # Passage avant + rétropropagation du score brut pour obtenir les gradients
     model.zero_grad()

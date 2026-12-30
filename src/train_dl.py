@@ -1,10 +1,15 @@
-"""Entraînement et évaluation des modèles Deep Learning : CNN personnalisé et ResNet-18 (Transfer Learning)."""
+"""Entraînement et évaluation des modèles Deep Learning : CNN personnalisé et ResNet-18 (Transfer Learning).
+Utilise une représentation forensique à 3 canaux (ELA max-poolé, résidu passe-haut max-poolé, structure)
+calculée à la résolution native avant redimensionnement en 224x224 afin de préserver les micro-retouches.
+"""
 
+import io
 import json
 import random
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
+import cv2
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -26,8 +31,37 @@ def _set_seed(seed: int = RANDOM_SEED) -> None:
     torch.manual_seed(seed)
 
 
+def make_forensic_rgb(image_path: Path, target_size: int = DL_IMG_SIZE) -> Image.Image:
+    """Construit une image 3 canaux (ELA, résidu passe-haut, niveaux de gris) préservant les pics locaux."""
+    im = Image.open(image_path).convert("RGB")
+    arr = np.array(im, dtype=np.float32)
+
+    # Canal 1 : ELA à la résolution native (Q=85) + dilatation locale pour survivre au redimensionnement
+    buf = io.BytesIO()
+    im.save(buf, format="JPEG", quality=85)
+    buf.seek(0)
+    resaved = np.array(Image.open(buf).convert("RGB"), dtype=np.float32)
+    ela = np.abs(arr - resaved).mean(axis=2)
+    ela_dil = cv2.dilate(ela, np.ones((7, 7), np.uint8))
+    ela_u8 = np.clip(ela_dil * 12.0, 0, 255).astype(np.uint8)
+
+    # Canal 2 : Résidu passe-haut (bruit local) + dilatation
+    gray_u8 = cv2.cvtColor(arr.astype(np.uint8), cv2.COLOR_RGB2GRAY)
+    hp = np.abs(gray_u8.astype(np.float32) - cv2.medianBlur(gray_u8, 5).astype(np.float32))
+    hp_dil = cv2.dilate(hp, np.ones((7, 7), np.uint8))
+    hp_u8 = np.clip(hp_dil * 8.0, 0, 255).astype(np.uint8)
+
+    # Canal 3 : Structure du document en niveaux de gris
+    ch_ela = cv2.resize(ela_u8, (target_size, target_size), interpolation=cv2.INTER_AREA)
+    ch_hp = cv2.resize(hp_u8, (target_size, target_size), interpolation=cv2.INTER_AREA)
+    ch_gray = cv2.resize(gray_u8, (target_size, target_size), interpolation=cv2.INTER_AREA)
+
+    forensic = np.stack([ch_ela, ch_hp, ch_gray], axis=2)
+    return Image.fromarray(forensic)
+
+
 class DocumentDataset(Dataset):
-    """Dataset PyTorch chargeant les images de documents et leurs étiquettes (0 ou 1)."""
+    """Dataset PyTorch chargeant la représentation forensique 3 canaux des documents."""
 
     def __init__(self, df: pd.DataFrame, transform: transforms.Compose) -> None:
         self.paths = [BASE_DIR / str(p) for p in df["image_path"].tolist()]
@@ -38,7 +72,7 @@ class DocumentDataset(Dataset):
         return len(self.paths)
 
     def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor]:
-        img = Image.open(self.paths[idx]).convert("RGB")
+        img = make_forensic_rgb(self.paths[idx], DL_IMG_SIZE)
         x = self.transform(img)
         y = torch.tensor(self.labels[idx], dtype=torch.float32)
         return x, y
@@ -49,7 +83,6 @@ class SimpleCNN(nn.Module):
 
     def __init__(self) -> None:
         super().__init__()
-        # Extracteur de caractéristiques visuelles (3 -> 32 -> 64 -> 128 -> 256 canaux)
         self.features = nn.Sequential(
             nn.Conv2d(3, 32, kernel_size=3, padding=1),
             nn.BatchNorm2d(32),
@@ -66,10 +99,8 @@ class SimpleCNN(nn.Module):
             nn.Conv2d(128, 256, kernel_size=3, padding=1),
             nn.BatchNorm2d(256),
             nn.ReLU(inplace=True),
-            # Conserve une grille 4x4 pour préserver la localisation des zones falsifiées
             nn.AdaptiveAvgPool2d((4, 4)),
         )
-        # Tête de classification binaire
         self.classifier = nn.Sequential(
             nn.Flatten(),
             nn.Dropout(0.3),
@@ -84,19 +115,16 @@ class SimpleCNN(nn.Module):
 
 
 def _build_resnet18() -> nn.Module:
-    """Construit un modèle ResNet-18 pré-entraîné sur ImageNet adapté à la classification binaire."""
+    """Construit un modèle ResNet-18 pré-entraîné adapté à l'entrée forensique 3 canaux."""
     try:
         model = models.resnet18(weights=models.ResNet18_Weights.DEFAULT)
     except Exception:
-        # Solution de repli sans poids pré-entraînés si hors ligne
         model = models.resnet18(weights=None)
 
-    # Gèle les couches basses (conv1, layer1, layer2) et fine-tune layer3, layer4 et fc
     for name, param in model.named_parameters():
         if not name.startswith(("layer3", "layer4", "fc")):
             param.requires_grad = False
 
-    # Remplace la dernière couche (1000 classes ImageNet -> 1 sortie binaire)
     in_features = model.fc.in_features
     model.fc = nn.Sequential(
         nn.Dropout(0.3),
@@ -151,16 +179,15 @@ def _train_model(
         n_samples = 0
         for x, y in train_loader:
             x, y = x.to(device), y.to(device)
-            optimizer.zero_grad()          # Réinitialise les gradients
-            logits = model(x).view(-1)     # Passage avant
-            loss = criterion(logits, y)    # Calcul de la perte BCE
-            loss.backward()                # Rétropropagation
-            optimizer.step()               # Mise à jour des poids
+            optimizer.zero_grad()
+            logits = model(x).view(-1)
+            loss = criterion(logits, y)
+            loss.backward()
+            optimizer.step()
             running_loss += float(loss.item()) * len(y)
             n_samples += len(y)
         scheduler.step()
 
-        # Évaluation en fin d'époque sur le jeu de validation
         train_loss = running_loss / max(1, n_samples)
         y_val, p_val, val_loss = _evaluate_loader(model, val_loader, device)
         val_auc = float(roc_auc_score(y_val, p_val))
@@ -168,7 +195,6 @@ def _train_model(
         history["val_loss"].append(val_loss)
         history["val_auc"].append(val_auc)
 
-        # Sauvegarde le modèle s'il améliore l'AUC de validation (ou la perte en cas d'égalité)
         if val_auc > best_val_auc or (np.isclose(val_auc, best_val_auc) and val_loss < best_val_loss):
             best_val_auc = val_auc
             best_val_loss = val_loss
@@ -176,7 +202,6 @@ def _train_model(
 
         print(f"[{name}] Epoch {epoch:02d}/{epochs} | train_loss={train_loss:.4f} | val_loss={val_loss:.4f} | val_auc={val_auc:.3f}")
 
-    # Recharge le meilleur modèle sauvegardé avant l'évaluation finale sur le jeu de test
     model.load_state_dict(torch.load(ckpt_path, map_location=device, weights_only=True))
     y_test, p_test, _ = _evaluate_loader(model, test_loader, device)
     metrics = compute_metrics(y_test, p_test)
@@ -209,17 +234,15 @@ def _plot_training_history(histories: Dict[str, Dict[str, List[float]]], out_pat
 
 
 def train_deep_learning(metadata_path: Path = METADATA_PATH) -> Dict[str, Dict[str, Any]]:
-    """Entraîne et évalue SimpleCNN et ResNet-18 (Transfer Learning)."""
+    """Entraîne et évalue SimpleCNN et ResNet-18 (Transfer Learning) sur entrées forensiques."""
     ensure_dirs()
     _set_seed()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"[DL] Périphérique utilisé : {device}")
 
     df = pd.read_csv(metadata_path)
-    # Normalisation standard ImageNet pour les réseaux convolutifs
     tfm = transforms.Compose(
         [
-            transforms.Resize((DL_IMG_SIZE, DL_IMG_SIZE)),
             transforms.ToTensor(),
             transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
         ]
@@ -233,7 +256,6 @@ def train_deep_learning(metadata_path: Path = METADATA_PATH) -> Dict[str, Dict[s
     val_loader = DataLoader(val_ds, batch_size=16, shuffle=False)
     test_loader = DataLoader(test_ds, batch_size=16, shuffle=False)
 
-    # 1. Entraînement du CNN personnalisé
     cnn_metrics, cnn_hist = _train_model(
         SimpleCNN(),
         "CNN",
@@ -246,7 +268,6 @@ def train_deep_learning(metadata_path: Path = METADATA_PATH) -> Dict[str, Dict[s
         device=device,
     )
 
-    # 2. Entraînement de ResNet-18 avec Transfer Learning
     resnet_metrics, resnet_hist = _train_model(
         _build_resnet18(),
         "ResNet18",

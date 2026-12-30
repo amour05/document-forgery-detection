@@ -18,7 +18,7 @@ from torchvision import transforms
 
 from src.config import DL_IMG_SIZE, FEATURES_PATH, MODELS_DIR, VIS_DIR
 from src.features import extract_image_features
-from src.train_dl import SimpleCNN, _build_resnet18
+from src.train_dl import SimpleCNN, _build_resnet18, make_forensic_rgb
 from src.visualize_tampering import compute_ela_map, compute_resnet_gradcam
 
 
@@ -33,7 +33,7 @@ def predict_document(image_path: Path, save_vis: bool = True) -> None:
     # 1. Extraction des 77 caractéristiques dans le même ordre de colonnes que features.csv
     feats = extract_image_features(image_path)
     if FEATURES_PATH.exists():
-        cols = [c for c in pd.read_csv(FEATURES_PATH, nrows=1).columns if c.startswith(("tex_", "cnt_", "hist_", "fft_"))]
+        cols = [c for c in pd.read_csv(FEATURES_PATH, nrows=1).columns if c.startswith(("for_", "tex_", "cnt_", "hist_", "fft_"))]
     else:
         cols = list(feats.keys())
     # Vecteur ligne (1, 77) pour l'entrée de scikit-learn
@@ -52,16 +52,16 @@ def predict_document(image_path: Path, save_vis: bool = True) -> None:
             verdict = "FALSIFIÉ" if prob >= 0.5 else "ORIGINAL"
             print(f"  - {label:28s} : {verdict:8s} (probabilité falsification = {prob:.1%})")
 
-    # 3. Prétraitement image et prédictions des modèles Deep Learning (CNN & ResNet-18)
+    # 3. Prétraitement forensique 3 canaux (ELA, Passe-haut, Gris) et prédictions DL
     tfm = transforms.Compose(
         [
-            transforms.Resize((DL_IMG_SIZE, DL_IMG_SIZE)),
             transforms.ToTensor(),
             transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
         ]
     )
     img = Image.open(image_path).convert("RGB")
-    x_tensor = tfm(img).unsqueeze(0).to(device)  # Tenseur de forme (1, 3, 224, 224)
+    forensic_img = make_forensic_rgb(image_path, DL_IMG_SIZE)
+    x_tensor = tfm(forensic_img).unsqueeze(0).to(device)  # Tenseur (1, 3, 224, 224)
 
     resnet_model = None
     for label, builder, fname in [
@@ -72,10 +72,9 @@ def predict_document(image_path: Path, save_vis: bool = True) -> None:
         if ckpt.exists():
             net = builder().to(device)
             net.load_state_dict(torch.load(ckpt, map_location=device, weights_only=True))
-            net.eval()  # Mode évaluation (désactive Dropout / fige BatchNorm)
+            net.eval()
             with torch.no_grad():
-                # Sigmoïde pour convertir le logit en probabilité [0, 1]
-                prob = float(torch.sigmoid(net(x_tensor).squeeze()).item())
+                prob = float(torch.sigmoid(net(x_tensor).view(-1)).item())
             verdict = "FALSIFIÉ" if prob >= 0.5 else "ORIGINAL"
             print(f"  - {label:28s} : {verdict:8s} (probabilité falsification = {prob:.1%})")
             if "ResNet18" in label:
