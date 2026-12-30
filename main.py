@@ -1,21 +1,31 @@
 """Point d'entrée principal du Projet 3 :
 Reconnaissance automatique des documents et détection de falsifications.
 Exécute séquentiellement les 6 étapes du cahier des charges + la visualisation optionnelle.
+
+Usage :
+    python main.py                  # Génère la base synthétique puis entraîne et évalue
+    python main.py --skip-generate  # Utilise vos propres images déjà placées dans data/original et data/forged
 """
+
+import argparse
 
 from src.evaluate import generate_comparison_report
 from src.features import extract_all_features
-from src.generate_dataset import generate_dataset
+from src.generate_dataset import build_metadata_from_folders, generate_dataset
 from src.train_dl import train_deep_learning
 from src.train_ml import train_classical_ml
 from src.visualize_tampering import visualize_suspicious_zones
 
 
-def main() -> None:
+def main(skip_generate: bool = False) -> None:
     """Lance le pipeline complet de bout en bout."""
-    # Étapes 1 à 3 : constitution de la base (originaux + falsifications artificielles)
-    print("=== Étape 1-3 : Génération de la base de documents (originaux & falsifiés) ===")
-    generate_dataset()
+    if skip_generate:
+        print("=== Étape 1-3 : Indexation de votre base existante (data/original & data/forged) ===")
+        build_metadata_from_folders()
+    else:
+        # Étapes 1 à 3 : constitution de la base (originaux + falsifications artificielles)
+        print("=== Étape 1-3 : Génération de la base de documents (originaux & falsifiés) ===")
+        generate_dataset()
 
     # Étape 4 : extraction des 4 familles de caractéristiques (Texture, Contours, Histogrammes, Fourier)
     print("\n=== Étape 4 : Extraction des caractéristiques (Texture, Contours, Histogrammes, Fourier) ===")
@@ -33,13 +43,20 @@ def main() -> None:
     print("\n=== Étape 6 : Évaluation et comparaison globale ===")
     generate_comparison_report()
 
-    # Livrable optionnel : cartes des zones suspectes (ELA + Grad-CAM)
-    print("\n=== Optionnel : Visualisation des zones suspectes (ELA & Grad-CAM) ===")
-    visualize_suspicious_zones()
+    # Livrable optionnel : cartes des zones suspectes (ELA & Grad-CAM)
+    if not skip_generate:
+        print("\n=== Optionnel : Visualisation des zones suspectes (ELA & Grad-CAM) ===")
+        visualize_suspicious_zones()
 
     print("\nPipeline complet terminé avec succès !")
 
 
 if __name__ == "__main__":
-    # Exécute main() uniquement si le script est lancé directement
-    main()
+    parser = argparse.ArgumentParser(description="Pipeline Projet 3 : Détection de falsifications.")
+    parser.add_argument(
+        "--skip-generate",
+        action="store_true",
+        help="Ne pas régénérer data/ ; utilise les images déjà présentes dans data/original et data/forged.",
+    )
+    args = parser.parse_args()
+    main(skip_generate=args.skip_generate)
