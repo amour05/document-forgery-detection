@@ -34,20 +34,20 @@ def _set_seed(seed: int = RANDOM_SEED) -> None:
 def make_forensic_rgb(image_path: Path, target_size: int = DL_IMG_SIZE) -> Image.Image:
     """Construit une image 3 canaux (ELA, résidu passe-haut, niveaux de gris) préservant les pics locaux."""
     im = Image.open(image_path).convert("RGB")
-    arr = np.array(im, dtype=np.float32)
+    arr_u8 = np.array(im, dtype=np.uint8)
 
-    # Canal 1 : ELA à la résolution native (Q=85) + dilatation locale pour survivre au redimensionnement
+    # Canal 1 : ELA à la résolution native (Q=85) en uint8 pour limiter l'empreinte mémoire
     buf = io.BytesIO()
     im.save(buf, format="JPEG", quality=85)
     buf.seek(0)
-    resaved = np.array(Image.open(buf).convert("RGB"), dtype=np.float32)
-    ela = np.abs(arr - resaved).mean(axis=2)
+    resaved_u8 = np.array(Image.open(buf).convert("RGB"), dtype=np.uint8)
+    ela = cv2.absdiff(arr_u8, resaved_u8).mean(axis=2, dtype=np.float32)
     ela_dil = cv2.dilate(ela, np.ones((7, 7), np.uint8))
     ela_u8 = np.clip(ela_dil * 12.0, 0, 255).astype(np.uint8)
 
     # Canal 2 : Résidu passe-haut (bruit local) + dilatation
-    gray_u8 = cv2.cvtColor(arr.astype(np.uint8), cv2.COLOR_RGB2GRAY)
-    hp = np.abs(gray_u8.astype(np.float32) - cv2.medianBlur(gray_u8, 5).astype(np.float32))
+    gray_u8 = cv2.cvtColor(arr_u8, cv2.COLOR_RGB2GRAY)
+    hp = cv2.absdiff(gray_u8, cv2.medianBlur(gray_u8, 5)).astype(np.float32)
     hp_dil = cv2.dilate(hp, np.ones((7, 7), np.uint8))
     hp_u8 = np.clip(hp_dil * 8.0, 0, 255).astype(np.uint8)
 
@@ -61,19 +61,19 @@ def make_forensic_rgb(image_path: Path, target_size: int = DL_IMG_SIZE) -> Image
 
 
 class DocumentDataset(Dataset):
-    """Dataset PyTorch chargeant la représentation forensique 3 canaux des documents."""
+    """Dataset PyTorch pré-calculant la représentation forensique 224x224 en mémoire."""
 
     def __init__(self, df: pd.DataFrame, transform: transforms.Compose) -> None:
         self.paths = [BASE_DIR / str(p) for p in df["image_path"].tolist()]
         self.labels = df["label"].astype(np.float32).tolist()
         self.transform = transform
+        self.cached_imgs = [make_forensic_rgb(p, DL_IMG_SIZE) for p in self.paths]
 
     def __len__(self) -> int:
         return len(self.paths)
 
     def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor]:
-        img = make_forensic_rgb(self.paths[idx], DL_IMG_SIZE)
-        x = self.transform(img)
+        x = self.transform(self.cached_imgs[idx])
         y = torch.tensor(self.labels[idx], dtype=torch.float32)
         return x, y
 
@@ -252,9 +252,9 @@ def train_deep_learning(metadata_path: Path = METADATA_PATH) -> Dict[str, Dict[s
     val_ds = DocumentDataset(df[df["split"] == "val"], tfm)
     test_ds = DocumentDataset(df[df["split"] == "test"], tfm)
 
-    train_loader = DataLoader(train_ds, batch_size=16, shuffle=True, drop_last=(len(train_ds) % 16 == 1))
-    val_loader = DataLoader(val_ds, batch_size=16, shuffle=False)
-    test_loader = DataLoader(test_ds, batch_size=16, shuffle=False)
+    train_loader = DataLoader(train_ds, batch_size=8, shuffle=True, drop_last=(len(train_ds) % 8 == 1))
+    val_loader = DataLoader(val_ds, batch_size=8, shuffle=False)
+    test_loader = DataLoader(test_ds, batch_size=8, shuffle=False)
 
     cnn_metrics, cnn_hist = _train_model(
         SimpleCNN(),

@@ -127,6 +127,13 @@ def visualize_suspicious_zones(metadata_path: Path = METADATA_PATH) -> None:
         gradcam = compute_resnet_gradcam(model, img_path, device)
         gt_mask = cv2.imread(str(mask_path), cv2.IMREAD_GRAYSCALE)
 
+        # Redimensionne pour l'affichage Matplotlib (évite les pics RAM sur images 4K)
+        disp_size = (640, 640)
+        img_rgb = cv2.resize(img_rgb, disp_size, interpolation=cv2.INTER_AREA)
+        ela = cv2.resize(ela, disp_size, interpolation=cv2.INTER_AREA)
+        gradcam = cv2.resize(gradcam, disp_size, interpolation=cv2.INTER_AREA)
+        gt_mask = cv2.resize(gt_mask, disp_size, interpolation=cv2.INTER_NEAREST)
+
         # Colonne 1 : document falsifié
         axes[row_idx, 0].imshow(img_rgb)
         axes[row_idx, 0].set_title(f"Falsifié ({sample['tamper_type']})")
