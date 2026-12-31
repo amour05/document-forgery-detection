@@ -5,6 +5,7 @@
 4. Caractéristiques fréquentielles (Transformée de Fourier 2D)
 """
 
+import gc
 import io
 from pathlib import Path
 from typing import Dict, List
@@ -168,8 +169,8 @@ def _extract_local_forensic_features(bgr: np.ndarray, gray: np.ndarray) -> Dict[
     buf = io.BytesIO()
     rgb_pil.save(buf, format="JPEG", quality=85)
     buf.seek(0)
-    resaved = np.array(Image.open(buf).convert("RGB"), dtype=np.float32)
-    ela = np.abs(bgr[:, :, ::-1].astype(np.float32) - resaved).mean(axis=2)
+    resaved = np.array(Image.open(buf).convert("RGB"), dtype=np.uint8)
+    ela = cv2.absdiff(bgr[:, :, ::-1], resaved).mean(axis=2, dtype=np.float32)
 
     for name, m in [("hp", hp), ("lap", lap), ("rg", rg), ("ela", ela)]:
         blk = m[: gh * 32, : gw * 32].reshape(32, gh, 32, gw).mean(axis=(1, 3)).ravel()
@@ -231,7 +232,7 @@ def extract_all_features(metadata_path: Path = METADATA_PATH, output_path: Path 
     rows: List[Dict[str, object]] = []
 
     # Parcourt chaque image référencée dans metadata.csv
-    for _, row in meta.iterrows():
+    for i_row, (_, row) in enumerate(meta.iterrows()):
         img_abs = BASE_DIR / str(row["image_path"])
         feats = extract_image_features(img_abs)
         feats["doc_id"] = int(row["doc_id"])
@@ -241,6 +242,8 @@ def extract_all_features(metadata_path: Path = METADATA_PATH, output_path: Path 
         feats["split"] = str(row["split"])
         feats["image_path"] = str(row["image_path"])
         rows.append(feats)
+        if i_row % 50 == 49:
+            gc.collect()
 
     df = pd.DataFrame(rows)
     df.to_csv(output_path, index=False)
