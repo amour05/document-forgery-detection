@@ -6,7 +6,9 @@ Usage :
 """
 
 import argparse
+import json
 import pickle
+import tempfile
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -17,29 +19,42 @@ from PIL import Image
 from torchvision import transforms
 
 from src.config import DL_IMG_SIZE, FEATURES_PATH, MODELS_DIR, VIS_DIR
+from src.normalize import normalize_image
 from src.features import extract_image_features
 from src.train_dl import SimpleCNN, _build_resnet18, make_forensic_rgb
 from src.visualize_tampering import compute_ela_map, compute_resnet_gradcam
 
 
-def predict_document(image_path: Path, save_vis: bool = True) -> None:
+def predict_document(image_path: Path, save_vis: bool = True) -> dict:
     """Analyse une image de document et affiche la prédiction des 4 modèles."""
     if not image_path.exists():
         raise FileNotFoundError(f"Image introuvable : {image_path}")
 
+    # Même ré-encodage qu'à l'entraînement ; le nom du fichier est conservé pour la carte
+    with tempfile.TemporaryDirectory() as tmp:
+        normalized = normalize_image(image_path, Path(tmp) / f"{image_path.stem}.jpg")
+        return _predict_normalized(normalized, save_vis)
+
+
+def _predict_normalized(image_path: Path, save_vis: bool) -> dict:
+    """Applique les quatre modèles à une image déjà normalisée."""
     # Utilise le GPU s'il est disponible, sinon le CPU
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    # 1. Extraction des 77 caractéristiques dans le même ordre de colonnes que features.csv
+    # 1. Extraction des caractéristiques dans le même ordre de colonnes qu'à l'entraînement
     feats = extract_image_features(image_path)
-    if FEATURES_PATH.exists():
+    cols_file = MODELS_DIR / "feature_columns.json"
+    if cols_file.exists():
+        cols = json.loads(cols_file.read_text(encoding="utf-8"))
+    elif FEATURES_PATH.exists():
         cols = [c for c in pd.read_csv(FEATURES_PATH, nrows=1).columns if c.startswith(("for_", "tex_", "cnt_", "hist_", "fft_"))]
     else:
         cols = list(feats.keys())
-    # Vecteur ligne (1, 77) pour l'entrée de scikit-learn
+    # Vecteur ligne (1, nb_caractéristiques) pour l'entrée de scikit-learn
     X = np.array([[feats[c] for c in cols]], dtype=np.float64)
 
-    print(f"\n=== Analyse du document : {image_path} ===")
+    results = {}
+    print(f"\n=== Analyse du document : {image_path.name} ===")
 
     # 2. Prédictions des modèles de Machine Learning classique (SVM & Random Forest)
     for label, fname in [("SVM", "svm_pipeline.pkl"), ("Random Forest", "rf_model.pkl")]:
@@ -49,6 +64,7 @@ def predict_document(image_path: Path, save_vis: bool = True) -> None:
                 clf = pickle.load(f)
             # Probabilité de la classe 1 (falsifié)
             prob = float(clf.predict_proba(X)[0, 1])
+            results[label] = prob
             verdict = "FALSIFIÉ" if prob >= 0.5 else "ORIGINAL"
             print(f"  - {label:28s} : {verdict:8s} (probabilité falsification = {prob:.1%})")
 
@@ -75,6 +91,7 @@ def predict_document(image_path: Path, save_vis: bool = True) -> None:
             net.eval()
             with torch.no_grad():
                 prob = float(torch.sigmoid(net(x_tensor).view(-1)).item())
+            results[label] = prob
             verdict = "FALSIFIÉ" if prob >= 0.5 else "ORIGINAL"
             print(f"  - {label:28s} : {verdict:8s} (probabilité falsification = {prob:.1%})")
             if "ResNet18" in label:
@@ -107,6 +124,8 @@ def predict_document(image_path: Path, save_vis: bool = True) -> None:
         plt.savefig(out_path, dpi=150)
         plt.close()
         print(f"\nCarte des zones suspectes sauvegardée -> {out_path}")
+
+    return results
 
 
 def main() -> None:

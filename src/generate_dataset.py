@@ -9,8 +9,11 @@ import re
 from pathlib import Path
 from typing import Dict, List
 
+import numpy as np
 import pandas as pd
+from PIL import Image
 
+from src.normalize import normalize_image
 from src.config import FORGED_DIR, METADATA_PATH, ORIGINAL_DIR, RANDOM_SEED, ensure_dirs
 
 
@@ -48,14 +51,28 @@ def build_metadata_from_folders(seed: int = RANDOM_SEED) -> pd.DataFrame:
     for pos, g in enumerate(groups):
         group_to_split[g] = "train" if pos < n_train else ("val" if pos < n_train + n_val else "test")
 
+    # Les quasi-doublons (même document sous deux identifiants) vont dans le même lot
+    thumbs = [np.asarray(Image.open(p).convert("L").resize((256, 256)), dtype=np.float32) for p in orig_files]
+    keys = [_extract_group_key(p) for p in orig_files]
+    for i in range(len(orig_files)):
+        for j in range(i):
+            if np.abs(thumbs[i] - thumbs[j]).mean() < 2.0:
+                old, new = group_to_split[keys[i]], group_to_split[keys[j]]
+                if old != new:
+                    for k, t in enumerate(thumbs):
+                        if group_to_split[keys[k]] == old and np.abs(thumbs[i] - t).mean() < 2.0:
+                            group_to_split[keys[k]] = new
+
     records: List[Dict[str, object]] = []
     for idx, (p, label, category) in enumerate(all_items):
         g_key = _extract_group_key(p)
+        root = ORIGINAL_DIR if label == 0 else FORGED_DIR
+        normalized = normalize_image(p, ORIGINAL_DIR.parent / "normalized" / category / p.relative_to(root).with_suffix(".jpg"))
         records.append(
             {
                 "doc_id": idx,
                 "group_key": g_key,
-                "image_path": str(p.relative_to(ORIGINAL_DIR.parent.parent)),
+                "image_path": normalized.relative_to(ORIGINAL_DIR.parent.parent).as_posix(),
                 "label": label,
                 "category": category,
                 "doc_type": p.parent.name if p.parent not in (ORIGINAL_DIR, FORGED_DIR) else "custom",

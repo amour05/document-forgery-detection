@@ -114,10 +114,10 @@ def _plot_rf_importance(rf: RandomForestClassifier, feature_names: List[str], ou
 
 
 def train_classical_ml(features_path: Path = FEATURES_PATH) -> Dict[str, Dict[str, Any]]:
-    """Entraîne et évalue SVM et Random Forest sur les 77 caractéristiques extraites."""
+    """Entraîne et évalue SVM et Random Forest sur toutes les caractéristiques extraites (forensiques et globales)."""
     ensure_dirs()
     df = pd.read_csv(features_path)
-    feature_cols = [c for c in df.columns if c.startswith(("tex_", "cnt_", "hist_", "fft_"))]
+    feature_cols = [c for c in df.columns if c.startswith(("for_", "tex_", "cnt_", "hist_", "fft_"))]
 
     # Séparation stricte selon les splits définis par paires dans metadata.csv
     train_df = df[df["split"] == "train"]
