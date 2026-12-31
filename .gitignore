@@ -8,3 +8,7 @@ data/real_originals/
 *.jpeg
 .DS_Store
 Thumbs.db
+
+# Données dérivées et cartes : contiennent des documents réels
+data/normalized/
+outputs/visualizations/
