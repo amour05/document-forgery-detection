@@ -117,7 +117,7 @@ def train_classical_ml(features_path: Path = FEATURES_PATH) -> Dict[str, Dict[st
     """Entraîne et évalue SVM et Random Forest sur les 77 caractéristiques extraites."""
     ensure_dirs()
     df = pd.read_csv(features_path)
-    feature_cols = [c for c in df.columns if c.startswith(("tex_", "cnt_", "hist_", "fft_"))]
+    feature_cols = [c for c in df.columns if c.startswith(("for_", "tex_", "cnt_", "hist_", "fft_"))]
 
     # Séparation stricte selon les splits définis par paires dans metadata.csv
     train_df = df[df["split"] == "train"]
